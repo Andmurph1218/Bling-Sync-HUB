@@ -319,6 +319,29 @@ describe('P1 — catálogo no banco', () => {
     });
   });
 
+  it('mantém a base inlineável ao cruzar CRE e busca parametrizada, preservando as estimativas do PostgreSQL', async () => {
+    const id = (await query<{ id: string }>(`INSERT INTO master_products (erp_id,erp_sku,name)
+      VALUES ('plan-local','PLAN-LOCAL','Plano local') RETURNING id`)).rows[0].id;
+    const variant = (await query<{ id: string }>(`INSERT INTO product_variants (master_product_id,erp_sku,is_active)
+      VALUES ($1,'PLAN-LOCAL',true) RETURNING id`, [id])).rows[0].id;
+    await query(`INSERT INTO channel_readiness_scores (master_product_id,variant_id,score_ns,score_ml)
+      VALUES ($1,$2,72,76)`, [id, variant]);
+    const database = vi.spyOn(poolInstance, 'query');
+    try {
+      const response = await request(app).get('/api/catalog/products?q=PLAN-LOCAL&cre_nuvemshop=blocked').set('Cookie', cookie);
+      expect(response.status).toBe(200);
+      expect(response.body.items.map((item: { id: string }) => item.id)).toEqual([id]);
+      const scopes = database.mock.calls.filter(([sql]) => String(sql).trim().startsWith('WITH catalog_base AS ('));
+      expect(scopes).toHaveLength(2);
+      for (const [sql, values] of scopes) {
+        expect(String(sql).match(/\bcatalog_base\b/g)).toHaveLength(2);
+        expect(values).toEqual(['%plan-local%']);
+      }
+    } finally {
+      database.mockRestore();
+    }
+  });
+
   it('filtra a pendência efetivamente exibida pelo canal, com uma consulta de contadores e nenhum HTTP', async () => {
     const http = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('catalog_filter_must_be_local'));
     const database = vi.spyOn(poolInstance, 'query');

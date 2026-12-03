@@ -378,6 +378,7 @@ function catalogScopeSql(baseWhere: string, filterWhere: string, filters: Catalo
   const existing = (channel: CatalogChannel) => `mp.id IN (SELECT product_id FROM channel_listing_links
     WHERE channel = '${channel}' AND link_status IN ('vinculado', 'sugerido') AND listing_id <> '')`;
   const attention = filters.link_nuvemshop?.includes('attention') || filters.link_mercadolivre?.includes('attention');
+  const baseIdsSql = `SELECT mp.id FROM master_products mp WHERE ${baseWhere}`;
   const percent = (channels: readonly CatalogChannel[]) => `((${completenessOkSql(channels)} * 100 + 4) / 9)::int`;
   return `WITH catalog_base AS (
     SELECT mp.id, mp.erp_id, mp.erp_sku, mp.name, mp.brand, mp.product_format,
@@ -386,7 +387,7 @@ function catalogScopeSql(baseWhere: string, filterWhere: string, filters: Catalo
     FROM master_products mp WHERE ${baseWhere}
   ), catalog_display AS (
     SELECT DISTINCT ON (pv.master_product_id) pv.master_product_id, pv.price, pv.ean, pv.ean_status
-    FROM product_variants pv WHERE pv.master_product_id IN (SELECT id FROM catalog_base)
+    FROM product_variants pv WHERE pv.master_product_id IN (${baseIdsSql})
     ORDER BY pv.master_product_id, pv.is_default DESC, (COALESCE(pv.price, 0) > 0) DESC, pv.updated_at DESC NULLS LAST, pv.erp_sku ASC
   ), catalog_cre AS (
     SELECT pv.master_product_id,
@@ -394,7 +395,7 @@ function catalogScopeSql(baseWhere: string, filterWhere: string, filters: Catalo
       CASE WHEN count(pv.id) = count(s.variant_id) THEN min(s.score_ml) ELSE NULL END AS score_ml
     FROM product_variants pv
     LEFT JOIN channel_readiness_scores s ON s.variant_id = pv.id AND s.master_product_id = pv.master_product_id
-    WHERE pv.is_active = true AND pv.master_product_id IN (SELECT id FROM catalog_base)
+    WHERE pv.is_active = true AND pv.master_product_id IN (${baseIdsSql})
     GROUP BY pv.master_product_id
   ), catalog_facts AS (
     SELECT mp.*, dv.price AS filter_price,

@@ -10,6 +10,7 @@
 - Catalog counters use search plus advanced filters before tab selection and pagination. Keep all counters in one aggregate query, and do not materialize `last_bling_snapshot` in the catalog CTE.
 - `has_image` means any `product_images` row, not an eligible cover. Channel attention filters must mirror the displayed integration checklist, including local seller-warehouse and existing-listing checks.
 - The catalog filter drawer owns advanced fields, not the debounced `q` search; applying a stale drawer draft must not erase a newer search. Only multi-value facets split on commas, never SKU/name/brand text.
+- Keep `catalog_base` single-consumer so PostgreSQL can inline it and retain product cardinality estimates. Variant/CRE ID scopes use parameterized `master_products` subqueries; reusing a materialized base there caused a 1-row estimate and a >30s CRE nested loop in production. `pg-mem` does not parse explicit materialization modifiers.
 
 # Verification
 
