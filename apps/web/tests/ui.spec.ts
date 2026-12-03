@@ -277,3 +277,129 @@ test('movimento reduzido: barras instantâneas e toast responsivo', async ({ pag
   expect(box!.x + box!.width).toBeLessThanOrEqual(390);
   await page.screenshot({ path: 'test-results/toast-mobile.png', fullPage: true });
 });
+
+for (const theme of ['light', 'dark'] as const) {
+  for (const width of [390, 720, 1440]) {
+    test(`catálogo filtros ${theme} ${width}px: aplica combinação vazia e remove chip sem perder a aba`, async ({ page }) => {
+      await catalogFixtures(page, theme);
+      await page.route('**/api/catalog/products?**', async route => {
+        const empty = new URL(route.request().url()).searchParams.get('has_image') === 'false';
+        await route.fulfill({ json: { items: empty ? [] : [creItem], total: empty ? 0 : 1,
+          counts: { todos: empty ? 0 : 1, ready: empty ? 0 : 1, pendentes: empty ? 0 : 1, publicados: 0, arquivados: 0, completude: 0, rejeitados: 0 } } });
+      });
+      await page.setViewportSize({ width, height: width === 720 ? 500 : 844 });
+      await page.goto(`${base}/catalogo`);
+      await page.getByRole('button', { name: /^Prontos/ }).click();
+      await expect(page).toHaveURL(/status=prontos/);
+      await page.getByRole('button', { name: /^Filtros avançados/ }).click();
+      const drawer = page.getByRole('dialog', { name: 'Filtros avançados' });
+      await expect(drawer).toBeVisible();
+      await drawer.getByText('Qualidade dos dados', { exact: true }).click();
+      await drawer.getByRole('checkbox', { name: 'Sem imagem', exact: true }).check();
+      if (width === 720) {
+        for (const title of ['Status do canal', 'Completude HUB', 'Prontidão CRE', 'Integrações']) {
+          await drawer.getByText(title, { exact: true }).click();
+        }
+        const lastOption = drawer.getByRole('checkbox', { name: 'Tem anúncio na Nuvemshop', exact: true });
+        await lastOption.scrollIntoViewIfNeeded();
+        await expect(lastOption).toBeInViewport();
+        expect(await drawer.locator('.overflow-y-auto').evaluate(element => element.scrollTop > 0)).toBe(true);
+      }
+      await expect(drawer.getByRole('button', { name: 'Aplicar filtros', exact: true })).toBeInViewport();
+      const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+      expect(axe.violations.map(issue => ({ id: issue.id, targets: issue.nodes.map(node => node.target) }))).toEqual([]);
+      await page.screenshot({ path: `test-results/catalog-filters-${theme}-${width}.png`, fullPage: true });
+      await drawer.getByRole('button', { name: 'Aplicar filtros', exact: true }).click();
+      await expect(page).toHaveURL(/has_image=false/);
+      const chip = page.getByRole('button', { name: 'Remover filtro Sem imagem', exact: true });
+      await expect(chip).toBeVisible();
+      await expect(page.getByRole('row').filter({ hasText: 'ATL-389' })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: /^Prontos/ })).toHaveAttribute('aria-pressed', 'true');
+      await chip.click();
+      await expect(page).not.toHaveURL(/has_image=/);
+      await expect(page).toHaveURL(/status=prontos/);
+      await expect(page.getByRole('row').filter({ hasText: 'ATL-389' })).toHaveCount(1);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    });
+  }
+}
+
+test('catálogo filtros: busca tem debounce de 300ms e não consulta termos intermediários', async ({ page }) => {
+  await catalogFixtures(page, 'light');
+  await page.goto(`${base}/catalogo`);
+  const search = page.getByRole('searchbox', { name: 'Buscar por SKU ou nome', exact: true });
+  await expect(search).toBeVisible();
+  await page.clock.install();
+  const terms: string[] = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/catalog/products' && url.searchParams.has('q')) terms.push(url.searchParams.get('q')!);
+  });
+  await search.fill('A');
+  await page.clock.fastForward(100);
+  await search.fill('AT');
+  await page.clock.fastForward(100);
+  await search.fill('ATL');
+  await page.clock.fastForward(299);
+  expect(terms).toEqual([]);
+  await page.clock.fastForward(1);
+  await expect.poll(() => terms).toEqual(['ATL']);
+  await expect(page).toHaveURL(/q=ATL/);
+});
+
+test('catálogo filtros: recarregar e voltar restauram filtros; Escape descarta o rascunho', async ({ page }) => {
+  await catalogFixtures(page, 'dark');
+  await page.goto(`${base}/catalogo?status=prontos&has_ncm=false&cre_nuvemshop=unscored`);
+  const chip = page.getByRole('button', { name: 'Remover filtro Sem NCM', exact: true });
+  await expect(chip).toBeVisible();
+  await chip.click();
+  await expect(page).not.toHaveURL(/has_ncm=/);
+  await expect(page).toHaveURL(/cre_nuvemshop=unscored/);
+  await page.goBack();
+  await expect(chip).toBeVisible();
+  await page.reload();
+  await expect(chip).toBeVisible();
+  const button = page.getByRole('button', { name: /^Filtros avançados/ });
+  await button.click();
+  const drawer = page.getByRole('dialog', { name: 'Filtros avançados' });
+  await drawer.getByText('Qualidade dos dados', { exact: true }).click();
+  await drawer.getByRole('checkbox', { name: 'Sem imagem', exact: true }).check();
+  await page.keyboard.press('Escape');
+  await expect(drawer).not.toBeVisible();
+  await expect(button).toBeFocused();
+  await expect(page).not.toHaveURL(/has_image=/);
+});
+
+test('catálogo filtros: remove texto com vírgula e somente uma faixa, preservando ordenação', async ({ page }) => {
+  await catalogFixtures(page, 'light');
+  await page.goto(`${base}/catalogo?brand=ACME%2C+Brasil&hub_completeness=full,high&sortBy=sku&sortOrder=asc&page=2`);
+  await page.getByRole('button', { name: 'Remover filtro Marca: ACME, Brasil', exact: true }).click();
+  await expect(page).not.toHaveURL(/brand=/);
+  await expect(page).not.toHaveURL(/page=/);
+  await page.getByRole('button', { name: 'Remover filtro Completude HUB: 100%', exact: true }).click();
+  await expect(page).toHaveURL(/hub_completeness=high/);
+  await expect(page).toHaveURL(/sortBy=sku/);
+  await expect(page).toHaveURL(/sortOrder=asc/);
+});
+
+test('catálogo filtros: aplicar o drawer não perde uma busca concluída durante o rascunho', async ({ page }) => {
+  await catalogFixtures(page, 'light');
+  await page.goto(`${base}/catalogo`);
+  await page.getByRole('searchbox', { name: 'Buscar por SKU ou nome', exact: true }).fill('ATL');
+  await page.getByRole('button', { name: /^Filtros avançados/ }).click();
+  const drawer = page.getByRole('dialog', { name: 'Filtros avançados' });
+  await expect(page).toHaveURL(/q=ATL/);
+  await drawer.getByText('Qualidade dos dados', { exact: true }).click();
+  await drawer.getByRole('checkbox', { name: 'Sem imagem', exact: true }).check();
+  await drawer.getByRole('button', { name: 'Aplicar filtros', exact: true }).click();
+  await expect(page).toHaveURL(/has_image=false/);
+  await expect(page).toHaveURL(/q=ATL/);
+});
+
+test('catálogo filtros: links legados de completude continuam filtráveis e limpáveis', async ({ page }) => {
+  await catalogFixtures(page, 'light');
+  await page.goto(`${base}/catalogo?status=completude&sku=ATL`);
+  await page.getByRole('button', { name: 'Limpar filtros', exact: true }).click();
+  await expect(page.getByRole('button', { name: /^Remover filtro/ })).toHaveCount(0);
+  await expect(page).not.toHaveURL(/sku=/);
+});

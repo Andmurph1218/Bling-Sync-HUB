@@ -6,6 +6,10 @@
 - Read channel scores and recommendations in batches. Catalog GET requests must not recalculate CRE or call the ERP.
 - `POST /api/catalog/products/:id/recalculate-readiness` is an operator/admin action using only local data. The existing CRE function persists both scores and their corresponding `channel_readiness_history`.
 - Channel linkage and channel quality are independent. Low CRE must not invent a link or silently change publication thresholds.
+- Catalog advanced filters use AND between fields and comma-separated OR values within the same facet. `status=prontos` aliases the legacy `ready` status; it means HUB checklist 100%, independently of CRE.
+- Catalog counters use search plus advanced filters before tab selection and pagination. Keep all counters in one aggregate query, and do not materialize `last_bling_snapshot` in the catalog CTE.
+- `has_image` means any `product_images` row, not an eligible cover. Channel attention filters must mirror the displayed integration checklist, including local seller-warehouse and existing-listing checks.
+- The catalog filter drawer owns advanced fields, not the debounced `q` search; applying a stale drawer draft must not erase a newer search. Only multi-value facets split on commas, never SKU/name/brand text.
 
 # Verification
 

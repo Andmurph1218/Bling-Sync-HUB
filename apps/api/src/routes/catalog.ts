@@ -5,6 +5,7 @@ import { requireAuth, requirePermission, requireRole } from '../auth/middleware.
 import { query, withTransaction } from '../db/pool.js';
 import { lookupChannelAttributeSpecs } from '../catalog/channel-attributes.js';
 import { listCatalog, parseCatalogSort, CatalogTab } from '../catalog/list.js';
+import { catalogFiltersSchema } from '../catalog/filters.js';
 import { listProblems } from '../catalog/problems.js';
 import {
   buildProblemsCsv,
@@ -44,9 +45,10 @@ import { ErpPostTimeoutError, ErpRejectedError, SkuAlreadyInErpError } from '../
 
 export const catalogRouter = Router();
 
-const TABS = ['todos', 'publicados', 'completude', 'rejeitados', 'arquivados', 'ready'] as const;
+const TABS = ['todos', 'publicados', 'completude', 'rejeitados', 'arquivados', 'ready', 'pendentes'] as const;
 
 function parseTab(value: unknown): CatalogTab {
+  if (value === 'prontos') return 'ready';
   return TABS.includes(value as CatalogTab) ? (value as CatalogTab) : 'todos';
 }
 
@@ -347,6 +349,11 @@ catalogRouter.get('/api/catalog/home', requireAuth, async (_req: Request, res: R
 
 catalogRouter.get('/api/catalog/products', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const filters = catalogFiltersSchema.safeParse(req.query);
+    if (!filters.success) {
+      res.status(400).json({ error: 'invalid_filters', fields: filters.error.flatten().fieldErrors });
+      return;
+    }
     const page = Number(req.query.page ?? 1);
     const pageSize = Number(req.query.pageSize ?? 50);
     const { sortBy, sortOrder } = parseCatalogSort(req.query.sortBy, req.query.sortOrder);
@@ -360,6 +367,7 @@ catalogRouter.get('/api/catalog/products', requireAuth, async (req: Request, res
       gap: String(req.query.pendencia ?? '') || undefined,
       sortBy,
       sortOrder,
+      filters: filters.data,
     });
     res.status(200).json({ ...listed, sortBy, sortOrder });
   } catch (error) {

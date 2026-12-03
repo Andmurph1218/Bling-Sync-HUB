@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import request from 'supertest';
 import { newDb, DataType } from 'pg-mem';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { createUser } from '../auth/service.js';
 import {
@@ -12,12 +12,24 @@ import {
   parseNuvemshopCategoryAttributes,
 } from '../catalog/channel-attributes.js';
 import { evaluateCatalogChecklist } from '../catalog/completeness.js';
-import { listCatalog, loadMappedAttributePayload } from '../catalog/list.js';
+import { listCatalog, loadMappedAttributePayload, matchesCatalogTab } from '../catalog/list.js';
 import { DbPoolLike, query, setPool } from '../db/pool.js';
 import { runAllMigrationsUp } from '../db/migrator.js';
 import { setRedis } from '../lib/redis.js';
 
 describe('P1 — atributos e completude', () => {
+  it('Prontos e Com Pendências podem se sobrepor, sem tratar CRE ausente como zero', () => {
+    const item = { archived: false, published: false, rejected: false,
+      checklist: { percent: 100, ready: true, tone: 'green' as const, items: [] } };
+    for (const [score, pending] of [[null, false], [0, true], [72, true], [80, false]] as const) {
+      const product = { ...item, readiness: { nuvemshop: { score } } };
+      expect(matchesCatalogTab(product, 'ready')).toBe(true);
+      expect(matchesCatalogTab(product, 'pendentes'), String(score)).toBe(pending);
+    }
+    expect(matchesCatalogTab({ ...item, checklist: { ...item.checklist, percent: 89, ready: false } }, 'pendentes')).toBe(true);
+    expect(matchesCatalogTab({ ...item, archived: true }, 'pendentes')).toBe(false);
+  });
+
   it('lê os obrigatórios das fixtures de Mercado Livre e Nuvemshop', () => {
     const ml = parseMercadoLivreCategoryAttributes(ML_CATEGORY_ATTRIBUTES_FIXTURE);
     const ns = parseNuvemshopCategoryAttributes(NS_CATEGORY_ATTRIBUTES_FIXTURE);
@@ -206,6 +218,7 @@ describe('P1 — catálogo no banco', () => {
     });
     expect(Date.now() - started).toBeLessThan(3000);
     expect(filtered.items.map((item) => item.sku)).toEqual(['SKU-0999']);
+    expect(filtered.counts.todos).toBe(1);
     const firstPage = await listCatalog({ tab: 'todos', sku: '', name: '', brand: '', page: 1, pageSize: 50 });
     const secondPage = await listCatalog({ tab: 'todos', sku: '', name: '', brand: '', page: 2, pageSize: 50 });
     expect(firstPage.items).toHaveLength(50);
@@ -245,6 +258,112 @@ describe('P1 — catálogo no banco', () => {
     await query(`INSERT INTO product_variants (master_product_id,erp_sku,is_active,is_default,price)
       VALUES ($1,'CRE-UNEVALUATED',true,false,1)`, [id]);
     expect((await listCatalog(input)).items[0].readiness.nuvemshop).toMatchObject({ score: null, variantsTotal: 2, variantsScored: 1 });
+  });
+
+  describe('filtros locais, faixas HUB e CRE', () => {
+    beforeAll(async () => {
+      await query(`INSERT INTO erp_category_mappings (erp_provider,erp_category_id,channel,channel_category_id)
+        VALUES ('bling','filter-category','nuvemshop','filter-ns')`);
+      for (const [suffix, image, eligible, ncm, score] of [
+        ['A', true, true, true, 72], ['B', true, false, true, 80], ['C', false, false, false, null],
+      ] as const) {
+        const id = (await query<{ id: string }>(`INSERT INTO master_products
+          (erp_id,erp_sku,name,ncm,ncm_status,ncm_fiscal_risk,erp_category_id)
+          VALUES ($1,$2,$3,$4,$5,false,'filter-category') RETURNING id`,
+          [`filter-${suffix}`, `FILTER-${suffix}`, `Filtro ${suffix}`, ncm ? '85362000' : '', ncm ? 'valid' : 'unknown'])).rows[0].id;
+        const variant = (await query<{ id: string }>(`INSERT INTO product_variants
+          (master_product_id,erp_sku,is_default,is_active,price,ean_status)
+          VALUES ($1,$2,true,true,100,'valid') RETURNING id`, [id, `FILTER-${suffix}`])).rows[0].id;
+        if (image) await query(`INSERT INTO product_images
+          (master_product_id,source_url,url_normalized,source_platform,is_cover_eligible)
+          VALUES ($1,$2,$2,'bling',$3)`, [id, `https://img.local/filter-${suffix}.jpg`, eligible]);
+        if (score !== null) await query(`INSERT INTO channel_readiness_scores
+          (master_product_id,variant_id,score_ns,score_ml) VALUES ($1,$2,$3,90)`, [id, variant, score]);
+        if (suffix === 'A') await query(`INSERT INTO channel_listing_links
+          (product_id,channel,listing_id,link_status) VALUES ($1,'nuvemshop','filter-ad','vinculado')`, [id]);
+      }
+    });
+    it.each([
+      ['has_image=false', ['FILTER-C']],
+      ['has_image=true', ['FILTER-A', 'FILTER-B']],
+      ['status=prontos', ['FILTER-A']],
+      ['status=prontos&has_image=false', []],
+      ['cre_nuvemshop=blocked', ['FILTER-A']],
+      ['cre_nuvemshop=ready', ['FILTER-B']],
+      ['cre_nuvemshop=unscored', ['FILTER-C']],
+      ['hub_completeness=full', ['FILTER-A']],
+      ['hub_completeness=high', ['FILTER-B']],
+      ['hub_completeness=medium', ['FILTER-C']],
+      ['hub_completeness=full,high', ['FILTER-A', 'FILTER-B']],
+      ['has_ncm=false', ['FILTER-C']],
+      ['link_nuvemshop=linked', ['FILTER-A']],
+      ['link_nuvemshop=unlinked', ['FILTER-B', 'FILTER-C']],
+      ['link_nuvemshop=attention', ['FILTER-A']],
+      ['has_listing_nuvemshop=true', ['FILTER-A']],
+      ['has_listing_nuvemshop=false', ['FILTER-B', 'FILTER-C']],
+      ['status=prontos&link_nuvemshop=linked&has_image=true', ['FILTER-A']],
+      ['status=pendentes', ['FILTER-A', 'FILTER-B', 'FILTER-C']],
+    ] as const)('combina %s sem confundir imagem, capa e avaliação', async (filters, expected) => {
+      const response = await request(app).get(`/api/catalog/products?sku=FILTER-&${filters}`).set('Cookie', cookie);
+      expect(response.status, filters).toBe(200);
+      expect(response.body.items.map((item: { sku: string }) => item.sku).sort(), filters).toEqual(expected);
+      expect(response.body.total, filters).toBe(expected.length);
+    });
+    it('conta o escopo filtrado sem recalcular CRE e rejeita parâmetros inválidos', async () => {
+      const cross = await request(app).get('/api/catalog/products?sku=FILTER-&cre_nuvemshop=blocked').set('Cookie', cookie);
+      expect(cross.body.counts).toMatchObject({ todos: 1, ready: 1, pendentes: 1 });
+      expect((await query(`SELECT count(*)::int AS count FROM channel_readiness_history
+        WHERE master_product_id IN (SELECT id FROM master_products WHERE erp_sku LIKE 'FILTER-%')`)).rows[0].count).toBe(0);
+      const invalid = await request(app).get('/api/catalog/products?has_image=perhaps').set('Cookie', cookie);
+      expect(invalid.status).toBe(400);
+    });
+  });
+
+  it('filtra a pendência efetivamente exibida pelo canal, com uma consulta de contadores e nenhum HTTP', async () => {
+    const http = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('catalog_filter_must_be_local'));
+    const database = vi.spyOn(poolInstance, 'query');
+    try {
+      await query(`INSERT INTO erp_category_mappings (erp_provider,erp_category_id,channel,channel_category_id)
+        VALUES ('bling','attention-category','nuvemshop','attention-ns')`);
+      const id = (await query<{ id: string }>(`INSERT INTO master_products
+        (erp_id,erp_sku,name,ncm,ncm_status,ncm_fiscal_risk,erp_category_id)
+        VALUES ('local-attention','LOCAL-ATTENTION','Local attention','85362000','valid',false,'attention-category') RETURNING id`)).rows[0].id;
+      const variant = (await query<{ id: string }>(`INSERT INTO product_variants
+        (master_product_id,erp_sku,is_default,is_active,price,ean_status)
+        VALUES ($1,'LOCAL-ATTENTION',true,true,100,'valid') RETURNING id`, [id])).rows[0].id;
+      await query(`INSERT INTO product_images (master_product_id,source_url,url_normalized,source_platform,is_cover_eligible)
+        VALUES ($1,'https://img.local/attention.jpg','https://img.local/attention.jpg','bling',true)`, [id]);
+      await query(`INSERT INTO channel_readiness_scores (master_product_id,variant_id,score_ns,score_ml)
+        VALUES ($1,$2,90,90)`, [id, variant]);
+      await query(`INSERT INTO platform_links (master_product_id,platform,platform_product_id,match_method,sync_status)
+        VALUES ($1,'nuvemshop','attention-platform','manual','linked')`, [id]);
+      const get = async (filter = '') => {
+        const start = database.mock.calls.length;
+        const response = await request(app).get(`/api/catalog/products?sku=LOCAL-ATTENTION${filter}`).set('Cookie', cookie);
+        expect(response.status).toBe(200);
+        const statements = database.mock.calls.slice(start).map(([sql]) => String(sql));
+        expect(statements.filter(sql => sql.includes(' AS todos') && sql.includes(' AS ready'))).toHaveLength(1);
+        return response.body;
+      };
+      const before = await get();
+      expect(before.items[0].checklist.percent).toBe(100);
+      expect(before.items[0].integrations.find((channel: { platform: string }) => channel.platform === 'nuvemshop').visual).toBe('attention');
+      expect((await get('&link_nuvemshop=attention')).items.map((item: { id: string }) => item.id)).toEqual([id]);
+      await query(`INSERT INTO stock_warehouses (bling_warehouse_id,name,role,include_in_push)
+        VALUES ('attention-warehouse','Local seller','seller',true)`);
+      await query(`INSERT INTO variant_stock_balances (variant_id,bling_warehouse_id,saldo_virtual)
+        VALUES ($1,'attention-warehouse',0)`, [variant]);
+      expect((await get()).items[0].integrations.find((channel: { platform: string }) => channel.platform === 'nuvemshop').visual).toBe('connected');
+      expect((await get('&link_nuvemshop=attention')).items).toEqual([]);
+      await query(`INSERT INTO channel_listing_links (product_id,channel,listing_id,link_status)
+        VALUES ($1,'nuvemshop','attention-listing','vinculado')`, [id]);
+      expect((await get('&link_nuvemshop=attention')).items.map((item: { id: string }) => item.id)).toEqual([id]);
+      expect((await query(`SELECT count(*)::int AS count FROM channel_readiness_history WHERE master_product_id = $1`, [id])).rows[0].count).toBe(0);
+      expect(http).not.toHaveBeenCalled();
+    } finally {
+      database.mockRestore();
+      http.mockRestore();
+    }
   });
 
   it('mapa verde materializa atributos no payload e manual não entra', async () => {

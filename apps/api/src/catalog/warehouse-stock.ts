@@ -52,17 +52,18 @@ export async function recomputeVariantStockFromBalances(): Promise<number> {
   return changed;
 }
 
+export const SELLER_PRODUCT_IDS_SQL = `SELECT DISTINCT pv.master_product_id
+  FROM product_variants pv
+  INNER JOIN variant_stock_balances b ON b.variant_id = pv.id
+  INNER JOIN stock_warehouses w ON w.bling_warehouse_id = b.bling_warehouse_id
+  WHERE w.role = 'seller' AND w.include_in_push = true`;
+
 /** Ids dos produtos com pelo menos um saldo em depósito seller marcado para envio. */
 export async function productsWithSellerWarehouse(productIds: string[]): Promise<Set<string>> {
   if (productIds.length === 0) return new Set();
   const placeholders = productIds.map((_, index) => `$${index + 1}`).join(', ');
   const found = await query<{ master_product_id: string }>(
-    `SELECT DISTINCT pv.master_product_id
-     FROM product_variants pv
-     INNER JOIN variant_stock_balances b ON b.variant_id = pv.id
-     INNER JOIN stock_warehouses w ON w.bling_warehouse_id = b.bling_warehouse_id
-     WHERE w.role = 'seller' AND w.include_in_push = true
-       AND pv.master_product_id IN (${placeholders})`,
+    `${SELLER_PRODUCT_IDS_SQL} AND pv.master_product_id IN (${placeholders})`,
     productIds
   );
   return new Set(found.rows.map((row) => row.master_product_id));

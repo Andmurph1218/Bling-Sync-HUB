@@ -17,7 +17,8 @@ import {
 } from './completeness.js';
 import { ACTIVE_CATALOG_CHANNELS, MERCADO_LIVRE_ACTIVE } from '../config/channels.js';
 import { ChannelIntegrationView, ChannelReadinessRow, ChannelReadinessView, describeChannelIntegration, describeChannelReadiness } from './integration-status.js';
-import { productsWithSellerWarehouse } from './warehouse-stock.js';
+import { productsWithSellerWarehouse, SELLER_PRODUCT_IDS_SQL } from './warehouse-stock.js';
+import { CatalogFilters, catalogFilterSql } from './filters.js';
 
 export type CatalogTab =
   | 'todos'
@@ -25,7 +26,10 @@ export type CatalogTab =
   | 'completude'
   | 'rejeitados'
   | 'arquivados'
+  | 'pendentes'
   | 'ready';
+
+const CATALOG_TABS: CatalogTab[] = ['todos', 'ready', 'pendentes', 'publicados', 'arquivados', 'completude', 'rejeitados'];
 
 /** Colunas ordenáveis da listagem. Valor fora da lista cai na ordenação padrão. */
 export const CATALOG_SORT_COLUMNS = ['name', 'sku', 'price', 'stock', 'completeness', 'type'] as const;
@@ -181,7 +185,8 @@ function pickDisplayVariants(rows: VariantRow[]): Map<string, VariantRow> {
 }
 
 export function matchesCatalogTab(
-  item: { archived: boolean; published: boolean; rejected: boolean; checklist: ChecklistResult },
+  item: { archived: boolean; published: boolean; rejected: boolean; checklist: ChecklistResult;
+    readiness?: Partial<Record<CatalogChannel, { score: number | null }>> },
   tab: CatalogTab
 ): boolean {
   if (tab === 'arquivados') return item.archived;
@@ -190,6 +195,10 @@ export function matchesCatalogTab(
   if (tab === 'publicados') return item.published;
   if (tab === 'rejeitados') return item.rejected;
   if (tab === 'completude') return !item.checklist.ready;
+  if (tab === 'pendentes') return !item.checklist.ready || ACTIVE_CATALOG_CHANNELS.some(channel => {
+    const score = item.readiness?.[channel]?.score;
+    return typeof score === 'number' && score >= 0 && score < 80;
+  });
   return item.checklist.ready;
 }
 
@@ -227,7 +236,6 @@ const DUPLICATE_EAN = `mp.id IN (
 )`;
 const LINKED = `mp.id IN (SELECT master_product_id FROM platform_links WHERE sync_status = 'linked')`;
 const FAILED_PUSH = `mp.id IN (SELECT master_product_id FROM push_jobs WHERE status = 'failed')`;
-const INCOMPLETE = `(${BLANK_SKU} OR ${NO_COVER} OR ${NO_CATEGORY} OR ${BAD_NCM} OR ${BAD_PRICE} OR ${MISSING_CHANNEL} OR ${BAD_EAN} OR ${DUPLICATE_EAN})`;
 
 const GAP_SQL: Record<string, string> = {
   sku: BLANK_SKU,
@@ -262,8 +270,9 @@ function tabSql(tab: CatalogTab): string {
   if (tab === 'arquivados') return `${ACTIVE} AND mp.archived_at IS NOT NULL`;
   if (tab === 'publicados') return `${NOT_ARCHIVED} AND ${LINKED}`;
   if (tab === 'rejeitados') return `${NOT_ARCHIVED} AND ${FAILED_PUSH}`;
-  if (tab === 'completude') return `${NOT_ARCHIVED} AND ${INCOMPLETE}`;
-  if (tab === 'ready') return `${NOT_ARCHIVED} AND NOT ${INCOMPLETE}`;
+  if (tab === 'completude') return `${NOT_ARCHIVED} AND mp.filter_hub_percent < 100`;
+  if (tab === 'ready') return `${NOT_ARCHIVED} AND mp.filter_hub_percent = 100`;
+  if (tab === 'pendentes') return `${NOT_ARCHIVED} AND (mp.filter_hub_percent < 100 OR ${ACTIVE_CATALOG_CHANNELS.map((channel) => `mp.filter_score_${channel === 'nuvemshop' ? 'ns' : 'ml'} < 80`).join(' OR ')})`;
   return NOT_ARCHIVED;
 }
 
@@ -289,20 +298,18 @@ function channelGreenSql(platform: CatalogChannel): string {
     SELECT cm.hub_category_id
     FROM channel_category_maps cm
     WHERE cm.platform = '${platform}'
-      AND EXISTS (
-        SELECT 1
+      AND cm.id IN (
+        SELECT am.channel_category_map_id
         FROM channel_attribute_maps am
-        WHERE am.channel_category_map_id = cm.id
-          AND am.channel_attribute_id IS NOT NULL
+        WHERE am.channel_attribute_id IS NOT NULL
           AND am.mode IS NOT NULL
           AND am.channel_attribute_name IS NOT NULL
           AND am.required IS NOT NULL
       )
-      AND NOT EXISTS (
-        SELECT 1
+      AND cm.id NOT IN (
+        SELECT am.channel_category_map_id
         FROM channel_attribute_maps am
-        WHERE am.channel_category_map_id = cm.id
-          AND am.required = true
+        WHERE am.required = true
           AND NOT (
             (am.mode = 'fixed' AND COALESCE(am.fixed_value, '') <> '')
             OR (am.mode = 'dynamic' AND COALESCE(am.source_field, '') <> '')
@@ -323,8 +330,6 @@ function channelGreenSql(platform: CatalogChannel): string {
   return `(${mappedCategorySql('mp', platform)} AND ${attributes})`;
 }
 
-const CHANNEL_GREEN_ALL = ACTIVE_CATALOG_CHANNELS.map(channelGreenSql).join(' AND ');
-
 const EAN_REQUIRED_CATEGORY = `mp.hub_category_id IN (
   SELECT cm.hub_category_id
   FROM channel_attribute_maps am
@@ -334,28 +339,85 @@ const EAN_REQUIRED_CATEGORY = `mp.hub_category_id IN (
 )`;
 
 const DUPLICATE_EAN_DISPLAY = `(dv.ean IS NOT NULL AND dv.ean <> '' AND dv.ean IN (
-  SELECT ean
-  FROM product_variants
-  WHERE ean IS NOT NULL AND ean <> ''
-  GROUP BY ean
-  HAVING count(DISTINCT master_product_id) > 1
+  SELECT pv.ean FROM product_variants pv
+  INNER JOIN product_variants other ON other.ean = pv.ean AND other.master_product_id <> pv.master_product_id
+  WHERE pv.ean IS NOT NULL AND pv.ean <> ''
 ))`;
 
 /**
  * Quantos dos 9 itens do checklist de catálogo estão ok. O percentual exibido é
  * `round(ok / 9 * 100)`, então ordenar por esta contagem ordena pelo percentual.
  */
-const COMPLETENESS_OK_SQL = `(
-  CASE WHEN NOT (${BLANK_SKU}) THEN 1 ELSE 0 END +
-  CASE WHEN NOT (${NO_COVER}) THEN 1 ELSE 0 END +
-  CASE WHEN NOT (${NO_CATEGORY}) THEN 1 ELSE 0 END +
-  CASE WHEN ${CHANNEL_GREEN_ALL} THEN 1 ELSE 0 END +
-  CASE WHEN ${CHANNEL_GREEN_ALL} THEN 1 ELSE 0 END +
-  CASE WHEN NOT (${EAN_REQUIRED_CATEGORY}) OR dv.ean_status = 'valid' THEN 1 ELSE 0 END +
-  CASE WHEN NOT (${BAD_NCM}) THEN 1 ELSE 0 END +
-  CASE WHEN dv.price IS NOT NULL AND dv.price > 0 THEN 1 ELSE 0 END +
-  CASE WHEN NOT (${DUPLICATE_EAN_DISPLAY}) THEN 1 ELSE 0 END
-)`;
+function completenessOkSql(channels: readonly CatalogChannel[]): string {
+  const mapped = channels.map((channel) => mappedCategorySql('mp', channel));
+  return `(
+    CASE WHEN COALESCE(trim(mp.erp_sku), '') <> '' THEN 1 ELSE 0 END +
+    CASE WHEN mp.id IN (SELECT master_product_id FROM product_images WHERE is_cover_eligible = true AND rights_status NOT IN ('third_party_risk', 'rejected')) THEN 1 ELSE 0 END +
+    CASE WHEN ${mapped.join(' OR ') || 'false'} THEN 1 ELSE 0 END +
+    CASE WHEN ${mapped.join(' AND ') || 'true'} THEN 1 ELSE 0 END +
+    CASE WHEN ${channels.map(channelGreenSql).join(' AND ') || 'true'} THEN 1 ELSE 0 END +
+    CASE WHEN NOT (${EAN_REQUIRED_CATEGORY}) OR dv.ean_status = 'valid' THEN 1 ELSE 0 END +
+    CASE WHEN NOT (${BAD_NCM}) THEN 1 ELSE 0 END +
+    CASE WHEN dv.price IS NOT NULL AND dv.price > 0 THEN 1 ELSE 0 END +
+    CASE WHEN NOT (${DUPLICATE_EAN_DISPLAY}) THEN 1 ELSE 0 END
+  )`;
+}
+
+const COMPLETENESS_OK_SQL = completenessOkSql(ACTIVE_CATALOG_CHANNELS);
+
+function catalogScopeSql(baseWhere: string, filterWhere: string, filters: CatalogFilters): string {
+  const linked = (channel: CatalogChannel) => `mp.id IN (
+    SELECT master_product_id FROM platform_links WHERE platform = '${channel}' AND sync_status IN ('linked', 'vinculado', 'sugerido')
+    UNION SELECT product_id FROM channel_listing_links WHERE channel = '${channel}' AND link_status IN ('vinculado', 'sugerido')
+    UNION SELECT pv.master_product_id FROM variant_channel_prices vcp INNER JOIN product_variants pv ON pv.id = vcp.variant_id WHERE vcp.platform = '${channel}'
+  )`;
+  const listing = (channel: CatalogChannel) => `mp.id IN (
+    SELECT master_product_id FROM platform_links WHERE platform = '${channel}' AND sync_status IN ('linked', 'vinculado', 'sugerido') AND trim(platform_product_id) <> ''
+    UNION SELECT product_id FROM channel_listing_links WHERE channel = '${channel}' AND link_status IN ('vinculado', 'sugerido') AND trim(listing_id) <> ''
+  )`;
+  const existing = (channel: CatalogChannel) => `mp.id IN (SELECT product_id FROM channel_listing_links
+    WHERE channel = '${channel}' AND link_status IN ('vinculado', 'sugerido') AND listing_id <> '')`;
+  const attention = filters.link_nuvemshop?.includes('attention') || filters.link_mercadolivre?.includes('attention');
+  const percent = (channels: readonly CatalogChannel[]) => `((${completenessOkSql(channels)} * 100 + 4) / 9)::int`;
+  return `WITH catalog_base AS (
+    SELECT mp.id, mp.erp_id, mp.erp_sku, mp.name, mp.brand, mp.product_format,
+      mp.erp_provider, mp.erp_category_id, mp.hub_category_id, mp.ncm, mp.ncm_status,
+      mp.ncm_fiscal_risk, mp.catalog_status, mp.archived_at, mp.updated_at
+    FROM master_products mp WHERE ${baseWhere}
+  ), catalog_display AS (
+    SELECT DISTINCT ON (pv.master_product_id) pv.master_product_id, pv.price, pv.ean, pv.ean_status
+    FROM product_variants pv WHERE pv.master_product_id IN (SELECT id FROM catalog_base)
+    ORDER BY pv.master_product_id, pv.is_default DESC, (COALESCE(pv.price, 0) > 0) DESC, pv.updated_at DESC NULLS LAST, pv.erp_sku ASC
+  ), catalog_cre AS (
+    SELECT pv.master_product_id,
+      CASE WHEN count(pv.id) = count(s.variant_id) THEN min(s.score_ns) ELSE NULL END AS score_ns,
+      CASE WHEN count(pv.id) = count(s.variant_id) THEN min(s.score_ml) ELSE NULL END AS score_ml
+    FROM product_variants pv
+    LEFT JOIN channel_readiness_scores s ON s.variant_id = pv.id AND s.master_product_id = pv.master_product_id
+    WHERE pv.is_active = true AND pv.master_product_id IN (SELECT id FROM catalog_base)
+    GROUP BY pv.master_product_id
+  ), catalog_facts AS (
+    SELECT mp.*, dv.price AS filter_price,
+      ${percent(ACTIVE_CATALOG_CHANNELS)} AS filter_hub_percent,
+      ${filters.link_nuvemshop?.includes('attention') ? percent(['nuvemshop']) : 'NULL::int'} AS filter_hub_ns,
+      ${filters.link_mercadolivre?.includes('attention') ? percent(['mercadolivre']) : 'NULL::int'} AS filter_hub_ml,
+      cr.score_ns AS filter_score_ns, cr.score_ml AS filter_score_ml,
+      ${attention ? `(mp.id IN (${SELLER_PRODUCT_IDS_SQL}))` : 'false'} AS filter_has_seller,
+      ${filters.link_nuvemshop?.includes('attention') ? `(${existing('nuvemshop')})` : 'false'} AS filter_existing_ns,
+      ${filters.link_mercadolivre?.includes('attention') ? `(${existing('mercadolivre')})` : 'false'} AS filter_existing_ml,
+      ${filters.has_image === undefined ? 'false' : '(mp.id IN (SELECT master_product_id FROM product_images))'} AS filter_has_image,
+      ${filters.rejected === undefined ? 'false' : `(${FAILED_PUSH})`} AS filter_rejected,
+      ${filters.link_nuvemshop?.length ? `(${linked('nuvemshop')})` : 'false'} AS filter_linked_ns,
+      ${filters.link_mercadolivre?.length ? `(${linked('mercadolivre')})` : 'false'} AS filter_linked_ml,
+      ${filters.has_listing_nuvemshop === undefined ? 'false' : `(${listing('nuvemshop')})`} AS filter_listing_ns,
+      ${filters.has_listing_mercadolivre === undefined ? 'false' : `(${listing('mercadolivre')})`} AS filter_listing_ml
+    FROM catalog_base mp
+    LEFT JOIN catalog_display dv ON dv.master_product_id = mp.id
+    LEFT JOIN catalog_cre cr ON cr.master_product_id = mp.id
+  ), catalog_scope AS (
+    SELECT mp.* FROM catalog_facts mp WHERE ${filterWhere}
+  )`;
+}
 
 /** `ORDER BY` da listagem. Sem `sortBy`, mantém o padrão por última atualização. */
 export function catalogOrderSql(sortBy: CatalogSortBy | null, sortOrder: CatalogSortOrder): string {
@@ -415,6 +477,7 @@ export async function listCatalog(input: {
   all?: boolean;
   sortBy?: CatalogSortBy | null;
   sortOrder?: CatalogSortOrder;
+  filters?: CatalogFilters;
 }): Promise<{
   items: CatalogListItem[];
   total: number;
@@ -441,7 +504,7 @@ export async function listCatalog(input: {
     params.push(value);
     return `$${params.length}`;
   };
-  const clauses = [tabSql(input.tab)];
+  const clauses = [ACTIVE];
   if (input.erpId) clauses.push(`mp.erp_id = ${bind(input.erpId)}`);
   const sku = input.sku.trim().toLowerCase();
   const name = input.name.trim().toLowerCase();
@@ -449,14 +512,23 @@ export async function listCatalog(input: {
   if (sku) clauses.push(`lower(mp.erp_sku) LIKE ${bind(`%${sku}%`)}`);
   if (name) clauses.push(`lower(COALESCE(mp.name, '')) LIKE ${bind(`%${name}%`)}`);
   if (brand) clauses.push(`lower(COALESCE(mp.brand, '')) LIKE ${bind(`%${brand}%`)}`);
+  if (input.filters?.q) {
+    const value = bind(`%${input.filters.q.toLowerCase()}%`);
+    clauses.push(`(lower(mp.erp_sku) LIKE ${value} OR lower(COALESCE(mp.name, '')) LIKE ${value})`);
+  }
   if (input.gap && QUALITY_GAP_SQL[input.gap]) clauses.push(QUALITY_GAP_SQL[input.gap]);
-  const where = clauses.join(' AND ');
-
-  const countRow = await query<{ count: number }>(
-    `SELECT count(*)::int AS count FROM master_products mp WHERE ${where}`,
-    params
+  const filterClauses = catalogFilterSql(input.filters ?? {}, bind);
+  const scope = catalogScopeSql(clauses.join(' AND '), filterClauses.join(' AND ') || 'true', input.filters ?? {});
+  const where = tabSql(input.tab);
+  const stats = await query<Record<string, number>>(
+    `${scope} SELECT ${[
+      ...CATALOG_TABS.map((tab) => `COALESCE(SUM(CASE WHEN ${tabSql(tab)} THEN 1 ELSE 0 END), 0)::int AS ${tab}`),
+      ...Object.entries(GAP_SQL).map(([code, sql]) => `COALESCE(SUM(CASE WHEN ${NOT_ARCHIVED} AND ${sql} THEN 1 ELSE 0 END), 0)::int AS gap_${code}`),
+    ].join(', ')} FROM catalog_scope mp`, params
   );
-  const total = countRow.rows[0]?.count ?? 0;
+  const stat = stats.rows[0] ?? {};
+  const countRecord = Object.fromEntries(CATALOG_TABS.map((tab) => [tab, stat[tab] ?? 0])) as Record<CatalogTab, number>;
+  const total = countRecord[input.tab];
   const pageSize = input.all ? Math.max(total, 1) : Math.min(Math.max(input.pageSize, 1), 100);
   const page = input.all ? 1 : Math.max(input.page, 1);
   const offset = input.all ? 0 : (page - 1) * pageSize;
@@ -473,10 +545,10 @@ export async function listCatalog(input: {
     : '';
   const productRows = await query<Pick<FlagRow, 'id' | 'erp_id' | 'erp_sku' | 'name' | 'brand' | 'product_format'
     | 'ncm_status' | 'ncm_fiscal_risk' | 'hub_category_id' | 'archived_at'>>(
-    `SELECT
+    `${scope} SELECT
        mp.id, mp.erp_id, mp.erp_sku, mp.name, mp.brand, mp.product_format,
        mp.ncm_status, mp.ncm_fiscal_risk, mp.hub_category_id, mp.archived_at
-     FROM master_products mp
+     FROM catalog_scope mp
      ${displayJoin}
      WHERE ${where}
      ORDER BY ${catalogOrderSql(sortBy, sortOrder)}
@@ -541,8 +613,6 @@ export async function listCatalog(input: {
     listings,
     categoryNames,
     sends,
-    counts,
-    gapCounts,
   ] = await Promise.all([
     ids.length
       ? query<{
@@ -651,22 +721,7 @@ export async function listCatalog(input: {
           [...ids, ...ids]
         )
       : empty,
-    Promise.all(
-      (['todos', 'publicados', 'completude', 'rejeitados', 'arquivados', 'ready'] as const).map(async (tab) => {
-        const row = await query<{ count: number }>(
-          `SELECT count(*)::int AS count FROM master_products mp WHERE ${tabSql(tab)}`
-        );
-        return [tab, row.rows[0]?.count ?? 0] as const;
-      })
-    ),
-    Promise.all(
-      Object.entries(GAP_SQL).map(async ([code, sql]) => {
-        const row = await query<{ count: number }>(
-          `SELECT count(*)::int AS count FROM master_products mp WHERE ${NOT_ARCHIVED} AND ${sql}`
-        );
-        return [code, row.rows[0]?.count ?? 0] as const;
-      })
-    ),
+
   ]);
 
   const mediaDir = getMediaStorageDir();
@@ -821,8 +876,7 @@ export async function listCatalog(input: {
     };
   });
 
-  const countRecord = Object.fromEntries(counts) as Record<CatalogTab, number>;
-  const byCode = Object.fromEntries(gapCounts);
+  const byCode = Object.fromEntries(Object.keys(GAP_SQL).map((code) => [code, stat[`gap_${code}`] ?? 0]));
   const gapSamples: Record<string, CatalogListItem[]> = {};
   if (input.collectGapSamples) {
     for (const code of Object.keys(GAP_SQL)) {

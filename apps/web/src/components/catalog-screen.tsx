@@ -1,9 +1,9 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { AlertTriangle, ArrowUp, ArrowUpDown, ImageOff, MoreVertical, PackageOpen, Pencil, Play, Plus, Search, SlidersHorizontal } from 'lucide-react';
+import { AlertTriangle, ArrowUp, ArrowUpDown, ImageOff, MoreVertical, PackageOpen, Pencil, Play, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
 import { ApiError, apiFetch, API_BASE_URL } from '../utils/api-client';
 import { EmptySkuNotice, isBlankSku } from './empty-sku-notice';
 import { buildBlingProductUrl } from '../utils/matching-signals';
@@ -13,8 +13,9 @@ import { Toaster, ToastMessage } from './toaster';
 import { MERCADO_LIVRE_ACTIVE } from '../config/channels';
 import useSWR from 'swr';
 import { MountedOverlay } from './ui/overlay';
+import { CATALOG_ADVANCED_FILTER_KEYS, CATALOG_FILTER_KEYS, CatalogFilterPanel, catalogFilterChips, readCatalogFilters, removeCatalogFilterValue } from './catalog-filter-panel';
 
-type CatalogTab = 'todos' | 'publicados' | 'completude' | 'rejeitados' | 'arquivados' | 'ready';
+type CatalogTab = 'todos' | 'publicados' | 'completude' | 'rejeitados' | 'arquivados' | 'ready' | 'pendentes';
 type SortColumn = 'name' | 'sku' | 'price' | 'stock' | 'completeness' | 'type';
 type SortOrder = 'asc' | 'desc';
 
@@ -207,9 +208,9 @@ interface VariantRow {
 
 const TABS: Array<{ id: CatalogTab; label: string }> = [
   { id: 'todos', label: 'Todos' },
+  { id: 'ready', label: 'Prontos' },
+  { id: 'pendentes', label: 'Com Pendências' },
   { id: 'publicados', label: 'Publicados' },
-  { id: 'completude', label: 'Completude' },
-  { id: 'rejeitados', label: 'Rejeitados' },
   { id: 'arquivados', label: 'Arquivados' },
 ];
 
@@ -296,18 +297,35 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
   const router = useRouter();
   const pathname = usePathname();
   const { sortBy, sortOrder } = readSort(search);
-  const initialTab = lockedTab ?? (search.get('status') === 'completude' ? 'completude' : search.get('status') === 'ready' ? 'ready' : 'todos');
-  const [tab, setTab] = useState<CatalogTab>(initialTab);
-  const [gap, setGap] = useState(search.get('pendencia') ?? '');
+  const filterValues = useMemo(() => readCatalogFilters(search), [search]);
+  const status = search.get('status');
+  const tab: CatalogTab = lockedTab ?? (status === 'prontos' || status === 'ready' ? 'ready' : TABS.some(item => item.id === status) ? status as CatalogTab : 'todos');
+  const page = Math.max(1, Math.floor(Number(search.get('page')) || 1));
+  const [searchText, setSearchText] = useState(filterValues.q ?? '');
+  const committedSearch = useRef(filterValues.q ?? '');
   const [view, setView] = useState<TopView>(search.get('aba') === 'envio' ? 'envio' : 'produtos');
-  const initialSku = search.get('sku') ?? '';
-  const [sku, setSku] = useState(initialSku);
-  const [name, setName] = useState('');
-  const [brand, setBrand] = useState('');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<{ id: string; top: number; left: number } | null>(null);
-  const [applied, setApplied] = useState({ sku: initialSku, name: '', brand: '' });
-  const [page, setPage] = useState(1);
+  const updateQuery = useCallback((patch: Record<string, string | null>) => {
+    const params = new URLSearchParams(search.toString());
+    for (const key of CATALOG_FILTER_KEYS) {
+      if (filterValues[key]) params.set(key, filterValues[key]);
+      else params.delete(key);
+    }
+    params.set('status', tab === 'ready' ? 'prontos' : tab);
+    params.delete('page');
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === null || value === '') params.delete(key);
+      else params.set(key, value);
+    }
+    router.push(`${pathname}?${params.toString()}`, { scroll: false });
+  }, [filterValues, pathname, router, search, tab]);
+  const setPage = (next: number | ((current: number) => number)) => updateQuery({ page: String(typeof next === 'function' ? next(page) : next) });
+  const apiParams = new URLSearchParams({ ...filterValues, status: tab === 'ready' ? 'prontos' : tab,
+    page: String(page), pageSize: '50', sortBy: sortBy ?? '', sortOrder });
+  const apiQuery = apiParams.toString();
+  const chips = catalogFilterChips(filterValues);
+  const advancedFilterCount = chips.filter(chip => chip.key !== 'q').length;
   const [data, setData] = useState<CatalogPayload | null>(null);
   const catalogVersion = useRef(0);
   const [loading, setLoading] = useState(true);
@@ -352,18 +370,7 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
     const version = catalogVersion.current;
     if (!quiet) setLoading(true);
     try {
-      const params = new URLSearchParams({
-        status: tab,
-        sku: applied.sku,
-        name: applied.name,
-        brand: applied.brand,
-        page: String(page),
-        pageSize: '50',
-        pendencia: gap,
-        sortBy: sortBy ?? '',
-        sortOrder,
-      });
-      const payload = await apiFetch<CatalogPayload>(`/api/catalog/products?${params.toString()}`);
+      const payload = await apiFetch<CatalogPayload>(`/api/catalog/products?${apiQuery}`);
       if (version !== catalogVersion.current) return;
       setData(payload);
       setError(null);
@@ -373,24 +380,22 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
         setError('Não foi possível ler o catálogo. Nenhum produto de exemplo é exibido.');
       }
     } finally {
-      if (!quiet) setLoading(false);
+      if (!quiet && version === catalogVersion.current) setLoading(false);
     }
-  }, [applied.brand, applied.name, applied.sku, gap, page, sortBy, sortOrder, tab]);
+  }, [apiQuery]);
 
   /** Coluna nova entra em desc; a mesma coluna inverte. A URL é a fonte da verdade. */
   const applySort = useCallback(
     (column: SortColumn) => {
       const nextOrder: SortOrder = sortBy === column ? (sortOrder === 'asc' ? 'desc' : 'asc') : 'desc';
-      const params = new URLSearchParams(search.toString());
-      params.set('sortBy', column);
-      params.set('sortOrder', nextOrder);
-      setPage(1);
-      router.replace(`${pathname}?${params.toString()}`, { scroll: false });
+      updateQuery({ sortBy: column, sortOrder: nextOrder });
     },
-    [pathname, router, search, sortBy, sortOrder]
+    [updateQuery, sortBy, sortOrder]
   );
 
   useEffect(() => {
+    catalogVersion.current += 1;
+    setSelected([]);
     void load();
   }, [load]);
 
@@ -402,19 +407,24 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
   }, [load]);
 
   useEffect(() => {
-    const nextGap = search.get('pendencia') ?? '';
-    const nextStatus = search.get('status');
-    setGap(nextGap);
-    if (!lockedTab && (nextStatus === 'completude' || nextStatus === 'ready')) {
-      setTab(nextStatus);
-    }
+    const next = filterValues.q ?? '';
+    if (next !== committedSearch.current) setSearchText(next);
+    committedSearch.current = next;
+  }, [filterValues.q]);
+
+  useEffect(() => {
+    const next = searchText.trim();
+    if (next === (filterValues.q ?? '')) return;
+    const timer = window.setTimeout(() => {
+      committedSearch.current = next;
+      updateQuery({ q: next || null });
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [filterValues.q, searchText, updateQuery]);
+
+  useEffect(() => {
     if (search.get('aba') === 'envio') setView('envio');
-    const skuParam = search.get('sku');
-    if (skuParam) {
-      setSku(skuParam);
-      setApplied((current) => ({ ...current, sku: skuParam }));
-    }
-  }, [lockedTab, search]);
+  }, [search]);
 
   useEffect(() => {
     if (view !== 'envio') return;
@@ -753,91 +763,45 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
 
           {view === 'produtos' && (
             <>
-              <div className="mt-4 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setFiltersOpen((open) => !open)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-color px-3 py-1.5 text-xs font-semibold text-text-primary"
-                  aria-expanded={filtersOpen}
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  Filtros avançados
+              <div className="mt-5 flex flex-col gap-3 sm:flex-row">
+                <label className="relative min-w-0 flex-1">
+                  <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-text-muted" aria-hidden="true" />
+                  <input type="search" aria-label="Buscar por SKU ou nome" placeholder="Buscar por SKU ou nome" value={searchText}
+                    onChange={event => setSearchText(event.target.value)}
+                    className="w-full rounded-lg border border-border-color bg-bg-surface py-2.5 pl-10 pr-3 text-sm text-text-primary placeholder:text-text-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent-copper" />
+                </label>
+                <button type="button" onClick={() => setFiltersOpen(true)} aria-expanded={filtersOpen} aria-haspopup="dialog"
+                  className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-border-color bg-bg-surface px-4 py-2.5 text-sm font-medium text-text-primary hover:bg-bg-base">
+                  <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />Filtros avançados
+                  {advancedFilterCount > 0 && <span className="rounded-full bg-bg-base px-2 text-xs tabular-nums">{advancedFilterCount}</span>}
                 </button>
-                {(lockedTab ? TABS.filter((item) => item.id === 'completude') : TABS).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setPage(1);
-                      setTab(item.id);
-                    }}
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
-                      tab === item.id
-                        ? 'border-sky-500/40 bg-sky-500/15 text-sky-900 dark:text-sky-100'
-                        : 'border-border-color text-text-muted'
-                    }`}
-                  >
-                    {item.label} {counts ? counts[item.id] : '…'}
+              </div>
+              <div className="mt-4 flex flex-wrap gap-2" role="group" aria-label="Status do catálogo">
+                {(lockedTab ? [{ id: lockedTab, label: 'Completude' }] : TABS).map(item => (
+                  <button key={item.id} type="button" aria-pressed={tab === item.id}
+                    onClick={() => updateQuery({ status: item.id === 'ready' ? 'prontos' : item.id })}
+                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-semibold ${tab === item.id
+                      ? 'border-text-primary bg-text-primary text-bg-base'
+                      : 'border-border-color bg-bg-surface text-text-muted hover:text-text-primary'}`}>
+                    {item.label}<span className="tabular-nums">{counts?.[item.id] ?? '…'}</span>
                   </button>
                 ))}
-                {!lockedTab && tab === 'ready' && (
-                  <span className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200">
-                    Prontos {counts ? counts.ready : '…'}
-                  </span>
-                )}
               </div>
-              {filtersOpen && (
-                <div className="mt-3 rounded-xl border border-border-color bg-bg-surface p-4">
-                  <div className="grid gap-3 sm:grid-cols-3">
-                    <label className="block text-[11px] text-text-muted">
-                      SKU
-                      <input value={sku} onChange={(event) => setSku(event.target.value)} className="mt-1 w-full rounded-lg border border-border-color bg-bg-base px-2 py-1.5 text-xs text-text-primary" />
-                    </label>
-                    <label className="block text-[11px] text-text-muted">
-                      Nome
-                      <input value={name} onChange={(event) => setName(event.target.value)} className="mt-1 w-full rounded-lg border border-border-color bg-bg-base px-2 py-1.5 text-xs text-text-primary" />
-                    </label>
-                    <label className="block text-[11px] text-text-muted">
-                      Marca
-                      <input value={brand} onChange={(event) => setBrand(event.target.value)} className="mt-1 w-full rounded-lg border border-border-color bg-bg-base px-2 py-1.5 text-xs text-text-primary" />
-                    </label>
-                  </div>
-                  <div className="mt-3 flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPage(1);
-                        setApplied({ sku, name, brand });
-                        setFiltersOpen(false);
-                      }}
-                      className="rounded-lg bg-text-primary px-2.5 py-1.5 text-[11px] font-semibold text-bg-base"
-                    >
-                      Filtrar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSku('');
-                        setName('');
-                        setBrand('');
-                        setApplied({ sku: '', name: '', brand: '' });
-                        setPage(1);
-                      }}
-                      className="rounded-lg border border-border-color px-2.5 py-1.5 text-[11px] text-text-primary"
-                    >
-                      Limpar
-                    </button>
-                  </div>
+              {chips.length > 0 && (
+                <div className="mt-3 flex flex-wrap items-center gap-2" aria-label="Filtros ativos">
+                  {chips.map(chip => {
+                    const label = chip.key === 'pendencia' ? `Pendência: ${GAP_LABEL[chip.value] ?? chip.value}` : chip.label;
+                    return <button key={`${chip.key}:${chip.value}`} type="button" aria-label={`Remover filtro ${label}`}
+                      onClick={() => updateQuery({ [chip.key]: removeCatalogFilterValue(filterValues, chip.key, chip.value) })}
+                      className="inline-flex max-w-full items-center gap-2 rounded-lg border border-border-color bg-bg-surface px-2.5 py-1.5 text-xs text-text-primary hover:bg-bg-base">
+                      <span className="min-w-0 truncate">{label}</span><X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    </button>;
+                  })}
+                  <button type="button" onClick={() => updateQuery(Object.fromEntries(CATALOG_FILTER_KEYS.map(key => [key, null])))} className="rounded-lg px-2 py-1.5 text-xs font-medium text-text-muted underline underline-offset-4 hover:text-text-primary">Limpar filtros</button>
                 </div>
               )}
-              {gap && (
-                <p className="mt-3 text-xs text-amber-200">
-                  Filtro de pendência: {GAP_LABEL[gap] ?? gap}.{' '}
-                  <button type="button" className="underline" onClick={() => { setGap(''); setPage(1); }}>
-                    Limpar filtro
-                  </button>
-                </p>
-              )}
+              {filtersOpen && <CatalogFilterPanel values={filterValues} onClose={() => setFiltersOpen(false)}
+                onApply={next => updateQuery(Object.fromEntries(CATALOG_ADVANCED_FILTER_KEYS.map(key => [key, next[key]?.trim() || null])))} />}
 
               <div className="mt-4 overflow-hidden rounded-xl border border-border-color">
                 <table className="w-full text-left text-xs">
