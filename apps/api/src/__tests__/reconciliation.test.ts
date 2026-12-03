@@ -10,7 +10,7 @@ import { setRedis } from '../lib/redis.js';
 import { MarketplaceListing, ErpConnector } from '../connectors/strategy/types.js';
 import { refreshMissingCommerce } from '../catalog/full-sync.js';
 import { resolveMatchingDecision } from '../engines/pire.js';
-import { connectedActiveChannels, reconcileListings } from '../services/reconciliation.service.js';
+import { connectedActiveChannels, reconcileListings, reconcileAll } from '../services/reconciliation.service.js';
 
 describe('reconciliação do anúncio', () => {
   const app = createApp();
@@ -85,6 +85,20 @@ describe('reconciliação do anúncio', () => {
     setPool(null);
   });
 
+  it('não sobrepõe reconciliação manual e completa', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const first = reconcileListings(async () => { entered(); await gate; return null; }, { sku: 'SKU-RECON' });
+    await started;
+    let duplicateReads = 0;
+    try {
+      await reconcileAll(async () => { duplicateReads += 1; return null; });
+      expect(duplicateReads).toBe(0);
+    } finally { release(); await first; }
+  });
+
   it('lista divergência e importa imagem sem alterar preço nem estoque do ERP', async () => {
     const listing: MarketplaceListing = {
       externalId: 'MLB123',
@@ -128,6 +142,72 @@ describe('reconciliação do anúncio', () => {
       [productId]
     );
     expect(images.rows[0]?.url_normalized).toBe('https://img.local/canal.jpg');
+  });
+
+  it('recupera saldos ausentes de vários produtos em uma consulta sem reler detalhes', async () => {
+    const { refreshMissingCommerceBatch } = await import('../catalog/full-sync.js');
+    for (const id of ['batch-a', 'batch-b']) {
+      const created = await query<{ id: string }>(`INSERT INTO master_products (erp_id, erp_sku, bling_tipo, product_format)
+        VALUES ($1, $1, 'P', 'S') RETURNING id`, [id]);
+      await query(`INSERT INTO product_variants (master_product_id, erp_sku, is_default, price, stock)
+        VALUES ($1, $2, true, 10, NULL)`, [created.rows[0].id, id]);
+    }
+    let calls = 0;
+    const erp = { pullStockBalances: async (ids: string[]) => {
+      calls += 1;
+      return ids.map((externalId) => ({ externalId, raw: { produto: { id: externalId }, saldoVirtualTotal: 7,
+        depositos: [{ id: 'DEP-RECON', saldoFisico: 7, saldoVirtual: 7 }] } }));
+    }, readCommerce: async () => { throw new Error('unexpected detail read'); } } as unknown as ErpConnector;
+    const values = await refreshMissingCommerceBatch(erp, ['batch-a', 'batch-b']);
+    expect(calls).toBe(1);
+    expect(values.get('batch-a')).toEqual({ price: 10, stock: 7 });
+    expect(values.get('batch-b')).toEqual({ price: 10, stock: 7 });
+  });
+
+  it('recupera preço do snapshot e só consulta saldos quando necessários', async () => {
+    const { BlingErpConnector } = await import('../connectors/bling/bling-erp.js');
+    await query(`INSERT INTO master_products (erp_id, erp_sku, bling_tipo, product_format, last_bling_snapshot, erp_snapshot_complete, erp_snapshot_at)
+      VALUES ('erp-price-cache', 'PRICE-CACHE', 'P', 'S', $1, true, now())`,
+      [JSON.stringify({ id: 'erp-price-cache', codigo: 'PRICE-CACHE', preco: 25, formato: 'S' })]);
+    let stockReads = 0;
+    let productReads = 0;
+    const erp = new BlingErpConnector({
+      list: async () => { throw new Error('unexpected list'); }, children: async () => [],
+      pull: async () => { productReads += 1; throw new Error('unexpected product read'); },
+      stock: async () => { stockReads += 1; return []; },
+      create: async () => { throw new Error('unexpected write'); },
+    });
+    expect((await erp.readCommerce('erp-price-cache', { price: true, stock: false }))?.lines[0]?.price).toBe(25);
+    expect(productReads).toBe(0);
+    expect(stockReads).toBe(0);
+    await erp.readCommerce('erp-price-cache', { price: false, stock: true });
+    expect(productReads).toBe(0);
+    expect(stockReads).toBe(1);
+  });
+
+  it('persiste preço zero retornado pelo ERP como dado carregado', async () => {
+    const created = await query<{ id: string }>(`INSERT INTO master_products (erp_id, erp_sku, bling_tipo, product_format)
+      VALUES ('erp-zero', 'ZERO', 'P', 'S') RETURNING id`);
+    await query(`INSERT INTO product_variants (master_product_id, erp_sku, is_default, price, stock)
+      VALUES ($1, 'ZERO', true, NULL, 0)`, [created.rows[0].id]);
+    const erp = { readCommerce: async () => ({ externalId: 'erp-zero', sku: 'ZERO', changedAt: null,
+      lines: [{ externalId: 'erp-zero', sku: 'ZERO', price: 0 }], balances: [] }) } as unknown as ErpConnector;
+    expect((await refreshMissingCommerce(erp, 'erp-zero')).price).toBe(0);
+  });
+
+  it('não repete fallback comercial para dados ausentes e aceita preço zero carregado', async () => {
+    const created = await query<{ id: string }>(`INSERT INTO master_products (erp_id, erp_sku, bling_tipo, product_format)
+      VALUES ('erp-negative-commerce', 'NEG-COMMERCE', 'P', 'S') RETURNING id`);
+    await query(`INSERT INTO product_variants (master_product_id, erp_sku, is_default, price, stock)
+      VALUES ($1, 'NEG-COMMERCE', true, NULL, NULL)`, [created.rows[0].id]);
+    let calls = 0;
+    const erp = { readCommerce: async () => { calls += 1; return null; } } as unknown as ErpConnector;
+    await refreshMissingCommerce(erp, 'erp-negative-commerce');
+    await refreshMissingCommerce(erp, 'erp-negative-commerce');
+    expect(calls).toBe(1);
+    await query(`UPDATE product_variants SET price = 0, stock = 0 WHERE master_product_id = $1`, [created.rows[0].id]);
+    expect(await refreshMissingCommerce(erp, 'erp-negative-commerce')).toEqual({ price: 0, stock: 0 });
+    expect(calls).toBe(1);
   });
 
   it('grava o preço do ERP na variação ATL-368 e vincula o anúncio da Nuvemshop', async () => {

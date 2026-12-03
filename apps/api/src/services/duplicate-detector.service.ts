@@ -3,6 +3,7 @@ import { getMarketplaceConnector } from '../connectors/strategy/factory.js';
 import { ListingSearchInput, RemoteListing } from '../connectors/strategy/types.js';
 import { query } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
+import { exclusiveWork } from '../lib/shared-work.js';
 import { connectedActiveChannels, reconcileAll } from './reconciliation.service.js';
 
 const CHANNELS = ['mercadolivre', 'nuvemshop'] as const;
@@ -193,9 +194,11 @@ async function searchWithFactory(channel: string, input: ListingSearchInput): Pr
 
 /** Varre o catálogo do HUB e os anúncios ativos dos canais. Não importa o conector do ERP. */
 export async function detectDuplicates(search: DuplicateSearch = searchWithFactory): Promise<{ erp: number; marketplace: number }> {
-  const erp = await detectErpDuplicates();
-  const marketplace = await detectMarketplaceDuplicates(search);
-  return { erp, marketplace };
+  return await exclusiveWork('detect:duplicates', async () => {
+    const erp = await detectErpDuplicates();
+    const marketplace = await detectMarketplaceDuplicates(search);
+    return { erp, marketplace };
+  }) ?? { erp: 0, marketplace: 0 };
 }
 
 let scheduledRunning = false;

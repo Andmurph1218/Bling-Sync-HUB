@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { sharedRead } from '../lib/shared-work.js';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import { Router, Request, Response, NextFunction } from 'express';
@@ -212,7 +213,7 @@ export async function discoverBlingWarehousesAndStores(): Promise<{
     refreshBlingTokenViaHttp
   );
 
-  const fetchBlingJson = async <T>(path: string): Promise<T> => {
+  const fetchBlingJson = async <T>(path: string): Promise<T> => sharedRead(`bling:discovery:${path}`, async () => {
     await loadConnectors();
     for (let attempt = 0; attempt < 4; attempt += 1) {
       await acquireErpRequestSlot();
@@ -239,7 +240,7 @@ export async function discoverBlingWarehousesAndStores(): Promise<{
       return (await res.json()) as T;
     }
     throw new Error(`Limite de tentativas excedido em GET ${path}`);
-  };
+  }, 60_000);
 
   const depositosRes = await fetchBlingJson<{
     data?: Array<{

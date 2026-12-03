@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { newDb, DataType } from 'pg-mem';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { runFullCatalogSync } from '../catalog/full-sync.js';
+import { runFullCatalogSync, stockForBatch } from '../catalog/full-sync.js';
 import { BlingProductPayload } from '../connectors/bling/fixtures.js';
 import { ErpConnector } from '../connectors/strategy/types.js';
 import { DbPoolLike, query, setPool } from '../db/pool.js';
@@ -23,6 +23,25 @@ function product(id: number, tipo: 'P' | 'S', extra: Record<string, unknown> = {
 }
 
 describe('sync completo do ERP', () => {
+  it('propaga pausa de cota para o worker sem concluir a página', async () => {
+    const { ErpDailyQuotaPausedError } = await import('../connectors/rate-limit-port.js');
+    const erp = { listCatalogPage: async () => { throw new ErpDailyQuotaPausedError(96_000, 'paused'); } } as unknown as ErpConnector;
+    await expect(runFullCatalogSync(erp)).rejects.toBeInstanceOf(ErpDailyQuotaPausedError);
+  });
+
+  it('consulta 50 saldos únicos em uma chamada mesmo quando IDs se repetem', async () => {
+    const batches: string[][] = [];
+    const erp = { pullStockBalances: async (ids: string[]) => {
+      batches.push(ids);
+      return ids.map((externalId) => ({ externalId, raw: { produto: { id: externalId } } }));
+    } } as unknown as ErpConnector;
+    const products = Array.from({ length: 50 }, (_, index) => product(index + 1, 'P'));
+    products.push(product(1, 'P'));
+    const balances = await stockForBatch(erp, products);
+    expect(balances.size).toBe(50);
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toHaveLength(50);
+  });
   it('pagina em lote, ignora serviço e variação filha, e grava só o produto pai', async () => {
     const pages = [
       ['1', '2'],

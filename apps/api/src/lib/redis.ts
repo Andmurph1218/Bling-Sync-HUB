@@ -16,7 +16,8 @@ export function getRedis(): RedisPingable {
       return activeRedis;
     }
     const client = new Redis(env.REDIS_URL, {
-      maxRetriesPerRequest: null,
+      maxRetriesPerRequest: 1,
+      commandTimeout: 5_000,
       lazyConnect: true,
     });
     client.on('error', (err: Error) => {

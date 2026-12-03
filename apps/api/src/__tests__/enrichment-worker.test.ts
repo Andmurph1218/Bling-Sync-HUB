@@ -135,6 +135,28 @@ describe('enriquecimento do catálogo', () => {
     });
   });
 
+  it('reaproveita o snapshot local completo e evita consultar novamente campos ausentes', async () => {
+    const { BlingErpConnector, LiveBlingCatalogReader } = await import('../connectors/bling/bling-erp.js');
+    await query(`INSERT INTO master_products (erp_id, erp_sku, name, bling_tipo, product_format, last_bling_snapshot, last_bling_sync)
+      VALUES ('erp-a-local-snapshot', 'LOCAL-SNAPSHOT', 'Local', 'P', 'S', $1, now())`,
+      [JSON.stringify({ id: 'local-snapshot', tributacao: { ncm: '94051099' }, imagemURL: 'https://orgbling.s3.amazonaws.com/local.jpg' })]);
+    class NoNetworkReader extends LiveBlingCatalogReader {
+      override async pull(): Promise<unknown> { throw new Error('rede não deveria ser usada'); }
+    }
+    const connector = new BlingErpConnector(new NoNetworkReader());
+    expect(await connector.fetchProductEnrichmentData('erp-a-local-snapshot')).toMatchObject({ ncm: '94051099', images: ['https://orgbling.s3.amazonaws.com/local.jpg'] });
+
+    await query(`INSERT INTO master_products (erp_id, erp_sku, name, bling_tipo, product_format)
+      VALUES ('negative-cache', 'NEGATIVE-CACHE', 'Sem dados na origem', 'P', 'S')`);
+    let reads = 0;
+    const erp = { fetchProductEnrichmentData: async () => { reads += 1; return { images: [], ncm: '', category: '' }; } } as unknown as ErpConnector;
+    await processEnrichmentBatch(erp, 'negative-');
+    const firstReads = reads;
+    expect(firstReads).toBeGreaterThan(0);
+    await processEnrichmentBatch(erp, 'negative-');
+    expect(reads).toBe(firstReads);
+  });
+
   it('recupera de 429 transitório e isola falha individual sem derrubar o lote inteiro', async () => {
     await query(
       `INSERT INTO master_products (erp_id, erp_sku, name, bling_tipo, product_format, ncm, ncm_status)

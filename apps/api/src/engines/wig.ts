@@ -540,8 +540,8 @@ async function processBlingWebhookInsideLock(evt: {
 
     // 4. Localiza ou faz upsert do master_product pelo erp_id (updated que chega antes do created faz upsert - Seção 10.2)
     let masterProductId: string | null = null;
-    const prodRes = await client.query<{ id: string }>(
-      `SELECT id FROM master_products WHERE erp_id = $1 FOR UPDATE`,
+    const prodRes = await client.query<{ id: string; last_bling_snapshot: Record<string, unknown> | null }>(
+      `SELECT id, last_bling_snapshot FROM master_products WHERE erp_id = $1 FOR UPDATE`,
       [evt.resource_id]
     );
 
@@ -579,12 +579,22 @@ async function processBlingWebhookInsideLock(evt: {
     // Se houver master_product e variantes ativas, registra mudança pendente para agregação do APE
     if (masterProductId) {
       // NUNCA copia estoque.saldoVirtualTotal em evento product (Seção 10.2)
-      await client.query(
-        `UPDATE master_products
-         SET last_bling_snapshot = $2, last_bling_sync = now(), updated_at = now()
-         WHERE id = $1`,
-        [masterProductId, JSON.stringify(data)]
-      );
+      if (resourceType === 'bling_product') {
+        const merge = (previous: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> =>
+          Object.fromEntries(Object.entries({ ...previous, ...patch }).map(([key, value]) => {
+            const before = previous[key];
+            return [key, value && before && typeof value === 'object' && typeof before === 'object'
+              && !Array.isArray(value) && !Array.isArray(before)
+              ? merge(before as Record<string, unknown>, value as Record<string, unknown>) : value];
+          }));
+        const snapshot = merge(prodRes.rows[0]?.last_bling_snapshot ?? {}, data);
+        await client.query(`UPDATE master_products SET last_bling_snapshot = $2, last_bling_sync = now(),
+          erp_enrichment_checked_at = NULL, erp_commerce_checked_at = NULL, updated_at = now() WHERE id = $1`,
+          [masterProductId, JSON.stringify(snapshot)]);
+      } else {
+        await client.query(`UPDATE master_products SET last_bling_sync = now(), erp_commerce_checked_at = NULL,
+          updated_at = now() WHERE id = $1`, [masterProductId]);
+      }
 
       const varsRes = await client.query<{ id: string }>(
         `SELECT id FROM product_variants

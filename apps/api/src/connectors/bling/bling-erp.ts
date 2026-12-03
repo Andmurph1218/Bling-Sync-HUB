@@ -1,4 +1,12 @@
 import https from 'node:https';
+import { sharedRead } from '../../lib/shared-work.js';
+import { ErpDailyQuotaPausedError } from '../rate-limit-port.js';
+
+class BlingHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
 import { OAuthTokenManager } from '../oauth-token-manager.js';
 async function refreshBlingToken(currentRefreshToken: string) {
   const oauth = await import('../../routes/oauth.js');
@@ -177,7 +185,7 @@ function blingError(path: string, status: number, data: unknown): Error {
     data && typeof data === 'object' && 'error' in data
       ? JSON.stringify((data as { error: unknown }).error).slice(0, 180)
       : '';
-  return new Error(`bling ${path} -> ${status}${message ? ` ${message}` : ''}`);
+  return new BlingHttpError(status, `bling ${path} -> ${status}${message ? ` ${message}` : ''}`);
 }
 
 function httpsSend(
@@ -334,12 +342,13 @@ export async function runBlingCall<T>(
       const delay = method === 'POST' && res.status !== 429
         ? null
         : blingRetryDelayMs(attempt, res.status, res.headers, Date.now(), options?.random);
-      if (delay === null || attempt === lastAttemptIndex) return { status: res.status, data: res.data };
-      if (res.status === 429 && options?.onRateLimit) {
+      if (res.status === 429 && delay !== null && options?.onRateLimit) {
         await options.onRateLimit(delay);
       }
+      if (delay === null || attempt === lastAttemptIndex) return { status: res.status, data: res.data };
       await wait(delay);
     } catch (error) {
+      if (error instanceof ErpDailyQuotaPausedError || (error instanceof Error && error.message === 'bling_rate_limiter_unavailable')) throw error;
       if (method === 'POST' && isBlingTimeout(error)) throw new BlingPostTimeoutError();
       lastError = error;
       if (method === 'POST' || attempt === lastAttemptIndex) break;
@@ -358,12 +367,21 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
   private readonly tokens = new OAuthTokenManager();
 
   protected async call<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data: T }> {
+    let renewedAfter401 = false;
     return runBlingCall(
       method,
       async () => {
+        let token = await this.tokens.getValidAccessToken('bling', refreshBlingToken);
         await acquireBlingRequestSlot();
-        const token = await this.tokens.getValidAccessToken('bling', refreshBlingToken);
-        const res = await httpsSend(method, `${BLING_BASE}${path}`, token, body);
+        let res = await httpsSend(method, `${BLING_BASE}${path}`, token, body);
+        if (res.status === 401 && !renewedAfter401) {
+          renewedAfter401 = true;
+          token = await this.tokens.getValidAccessToken('bling', refreshBlingToken, {
+            forceRefresh: true, knownStaleAccessToken: token,
+          });
+          await acquireBlingRequestSlot();
+          res = await httpsSend(method, `${BLING_BASE}${path}`, token, body);
+        }
         const data = res.text ? (JSON.parse(res.text) as T) : (null as T);
         return { status: res.status, data, headers: res.headers };
       },
@@ -378,6 +396,12 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
 
   private async get<T>(path: string): Promise<{ status: number; data: T }> {
     return this.call<T>('GET', path);
+  }
+
+  async readJson<T>(path: string): Promise<T> {
+    const response = await this.get<T>(path);
+    if (response.status >= 400) throw blingError(path, response.status, response.data);
+    return response.data;
   }
 
   async categoryPage(page: number, pageSize: number): Promise<BlingStoreCategory[]> {
@@ -422,10 +446,12 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
 
   async pull(externalId: string): Promise<unknown | null> {
     const path = `/produtos/${encodeURIComponent(externalId)}`;
-    const res = await this.get<{ data?: unknown }>(path);
-    if (res.status === 404) return null;
-    if (res.status >= 400) throw blingError(path, res.status, res.data);
-    return res.data.data ?? null;
+    return sharedRead(`bling:product:${externalId}`, async () => {
+      const res = await this.get<{ data?: unknown }>(path);
+      if (res.status === 404) return null;
+      if (res.status >= 400) throw blingError(path, res.status, res.data);
+      return res.data.data ?? null;
+    });
   }
 
   async stock(externalIds: string[]): Promise<ErpStockBalance[]> {
@@ -442,7 +468,7 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
     try {
       return await this.stockOnce(externalIds);
     } catch (error) {
-      if (externalIds.length <= 1) throw error;
+      if (!(error instanceof BlingHttpError) || error.status !== 414 || externalIds.length <= 1) throw error;
       const middle = Math.ceil(externalIds.length / 2);
       const left = await this.stockChunk(externalIds.slice(0, middle));
       const right = await this.stockChunk(externalIds.slice(middle));
@@ -653,7 +679,23 @@ export class BlingErpConnector implements ErpConnector {
   }
 
   async fetchProductEnrichmentData(erpId: string): Promise<ErpProductEnrichmentData> {
+    const cached = await query<{
+      last_bling_snapshot: unknown; erp_snapshot_complete: boolean;
+      erp_snapshot_at: Date | string | null; last_bling_sync: Date | string | null;
+    }>(`SELECT last_bling_snapshot, erp_snapshot_complete, erp_snapshot_at, last_bling_sync
+        FROM master_products WHERE erp_provider = 'bling' AND erp_id = $1`, [erpId]);
+    const row = cached.rows[0];
+    const data = readBlingEnrichment(row?.last_bling_snapshot);
+    const stamp = row?.erp_snapshot_at ?? row?.last_bling_sync;
+    if (stamp && Date.now() - new Date(stamp).getTime() < 86_400_000
+      && (row.erp_snapshot_complete || (data.ncm.length === 8 && data.images.length > 0))) return data;
+    const startedAt = new Date().toISOString();
     const product = await this.reader.pull(erpId);
+    if (product) {
+      await query(`UPDATE master_products SET last_bling_snapshot = $2, erp_snapshot_complete = true,
+        erp_snapshot_at = now() WHERE erp_provider = 'bling' AND erp_id = $1
+        AND (last_bling_sync IS NULL OR last_bling_sync <= $3)`, [erpId, JSON.stringify(product), startedAt]);
+    }
     return readBlingEnrichment(product);
   }
 
@@ -661,10 +703,31 @@ export class BlingErpConnector implements ErpConnector {
     return this.reader.pull(externalId);
   }
 
-  async readCommerce(externalId: string): Promise<ErpCommerceSnapshot | null> {
-    const raw = await this.reader.pull(externalId);
+  async readCommerce(externalId: string, needs = { price: true, stock: true }): Promise<ErpCommerceSnapshot | null> {
+    const cached = await query<{
+      erp_sku: string; last_bling_snapshot: BlingCommerceProduct | null;
+      erp_snapshot_at: Date | string | null;
+    }>(`SELECT erp_sku, last_bling_snapshot, erp_snapshot_at FROM master_products
+        WHERE erp_provider = 'bling' AND erp_id = $1`, [externalId]);
+    const row = cached.rows[0];
+    let raw: unknown = null;
+    const snapshot = row?.last_bling_snapshot;
+    const fresh = row?.erp_snapshot_at && Date.now() - new Date(row.erp_snapshot_at).getTime() < 86_400_000;
+    if (fresh && snapshot && blingMoney(snapshot.preco) !== null) raw = snapshot;
+    if (!needs.price && !raw) {
+      const variants = await query<{ bling_variant_id: string | null; erp_sku: string; is_default: boolean }>(
+        `SELECT pv.bling_variant_id, pv.erp_sku, pv.is_default FROM product_variants pv
+         JOIN master_products mp ON mp.id = pv.master_product_id WHERE mp.erp_id = $1`, [externalId]);
+      if (variants.rows.every((variant) => variant.bling_variant_id || variant.is_default)) {
+        raw = { id: externalId, codigo: row?.erp_sku ?? externalId, variacoes: variants.rows.flatMap((variant) => {
+          const id = variant.bling_variant_id ?? (variant.is_default ? externalId : null);
+          return id ? [{ id, codigo: variant.erp_sku }] : [];
+        }) };
+      }
+    }
+    raw ??= await this.reader.pull(externalId);
     if (!raw || typeof raw !== 'object') return null;
-    const product = raw as BlingCommerceProduct;
+    const product = structuredClone(raw) as BlingCommerceProduct;
     if (product.formato === 'V' && (!product.variacoes || product.variacoes.length === 0)) {
       const children: BlingCommerceProduct[] = [];
       for (const childId of await this.reader.children(externalId)) {
@@ -676,7 +739,7 @@ export class BlingErpConnector implements ErpConnector {
     const draft = blingCommerceFromPayload(product, []);
     if (!draft) return null;
     const ids = [...new Set([draft.externalId, ...draft.lines.map((line) => line.externalId)])];
-    return { ...draft, balances: await this.reader.stock(ids) };
+    return { ...draft, balances: needs.stock ? await this.reader.stock(ids) : [] };
   }
 
   pullStockBalances(externalIds: string[]): Promise<ErpStockBalance[]> {

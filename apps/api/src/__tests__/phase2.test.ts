@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { newDb, DataType } from 'pg-mem';
-import { beforeAll, afterAll, describe, expect, it } from 'vitest';
+import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
 import { DbPoolLike, query, setPool } from '../db/pool.js';
 import { runAllMigrationsUp } from '../db/migrator.js';
 import {
@@ -176,6 +176,31 @@ describe('Fase 2 — Conectores, Rate Limiter Global (3 req/s + 120k/dia) e OAut
     expect(storedAfter?.accessToken).toBe('fresh_access_token_v2');
     expect(storedAfter?.refreshToken).toBe('rotated_refresh_token_v2');
     expect(storedAfter?.rotatedAt).toBeInstanceOf(Date);
+  });
+
+  it('compartilha descoberta simultânea de depósitos e canais sem repetir GETs', async () => {
+    const { discoverBlingWarehousesAndStores } = await import('../routes/oauth.js');
+    let calls = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    });
+    try {
+      await Promise.all([discoverBlingWarehousesAndStores(), discoverBlingWarehousesAndStores()]);
+      expect(calls).toBe(2);
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it('revalida a expiração dentro do lock antes de renovar por expiração', async () => {
+    const manager = new OAuthTokenManager();
+    await manager.upsertToken({ provider: 'bling', accessToken: 'fresh-locked', refreshToken: 'refresh-locked', expiresAt: new Date(Date.now() + 3_600_000) });
+    let calls = 0;
+    const refreshed = await manager.refreshSingleFlight('bling', async () => {
+      calls += 1;
+      return { accessToken: 'redundant', refreshToken: 'redundant', expiresInSeconds: 3600 };
+    });
+    expect(refreshed.accessToken).toBe('fresh-locked');
+    expect(calls).toBe(0);
   });
 
   it('4. BlingConnector grava hub_writes em applyToBling, recupera de 401 com single-flight e salva cursor em sync_cursors', async () => {

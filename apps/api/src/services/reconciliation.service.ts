@@ -1,4 +1,5 @@
-import { refreshMissingCommerce } from '../catalog/full-sync.js';
+import { refreshMissingCommerceBatch } from '../catalog/full-sync.js';
+import { exclusiveWork } from '../lib/shared-work.js';
 import { productsWithSellerWarehouse } from '../catalog/warehouse-stock.js';
 import { ACTIVE_CATALOG_CHANNELS } from '../config/channels.js';
 import { activeErpConnector, getMarketplaceConnector } from '../connectors/strategy/factory.js';
@@ -249,6 +250,14 @@ export async function reconcileListings(
   read: ListingReader = defaultReader,
   options: ReconcileOptions = {}
 ): Promise<{ snapshots: number; alerts: number; linked: number; scanned: number; lastId: string | null }> {
+  return await exclusiveWork('reconcile:catalog', () => reconcileListingsUnlocked(read, options))
+    ?? { snapshots: 0, alerts: 0, linked: 0, scanned: 0, lastId: null };
+}
+
+async function reconcileListingsUnlocked(
+  read: ListingReader,
+  options: ReconcileOptions
+): Promise<{ snapshots: number; alerts: number; linked: number; scanned: number; lastId: string | null }> {
   const limit = options.limit ?? READY_LIMIT;
   const afterId = options.afterId?.trim() ?? '';
   const sku = options.sku?.trim() ?? '';
@@ -314,9 +323,9 @@ export async function reconcileListings(
   let snapshots = 0;
   let alerts = 0;
   let linked = 0;
+  const pending: Array<{ row: HubRow; channel: string; listing: MarketplaceListing }> = [];
   for (const raw of products.rows) {
     const row: HubRow = { ...raw, image_count: imagesByProduct.get(raw.id) ?? 0 };
-    let commerceChecked = false;
     const skus = await skusFor(row.id, row.erp_sku);
     for (const channel of activeChannels) {
       let listing: MarketplaceListing | null = null;
@@ -348,16 +357,23 @@ export async function reconcileListings(
         );
         continue;
       }
-      if (
-        !commerceChecked &&
-        process.env.VITEST !== 'true' &&
-        (asNumber(row.price) === null || (asNumber(row.price) ?? 0) <= 0 || asNumber(row.stock) === null)
-      ) {
-        commerceChecked = true;
-        const refreshed = await refreshMissingCommerce(activeErpConnector(), row.erp_id);
-        if (refreshed.price !== null) row.price = String(refreshed.price);
-        if (refreshed.stock !== null) row.stock = String(refreshed.stock);
-      }
+      pending.push({ row, channel, listing });
+    }
+  }
+  const incompleteIds = [...new Set(pending.filter(({ row }) =>
+    asNumber(row.price) === null || (asNumber(row.price) ?? 0) < 0 || asNumber(row.stock) === null
+  ).map(({ row }) => row.erp_id))];
+  const commerce = process.env.VITEST === 'true' ? new Map() : await refreshMissingCommerceBatch(activeErpConnector(), incompleteIds)
+    .catch((error: unknown) => {
+      logger.warn('Atualização comercial em lote falhou; sem fallback individual nesta passagem.', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return new Map();
+    });
+  for (const { row, channel, listing } of pending) {
+      const refreshed = commerce.get(row.erp_id);
+      if (refreshed?.price != null) row.price = String(refreshed.price);
+      if (refreshed?.stock != null) row.stock = String(refreshed.stock);
       if (await linkIfMissing(row, channel, listing)) linked += 1;
       if (await auditListingCategory(row.id, channel, listing, categories.get(row.id)?.get(channel) ?? null)) alerts += 1;
       const found = compare(row, channel, listing, sellerProducts.has(row.id));
@@ -377,13 +393,17 @@ export async function reconcileListings(
       }
       snapshots += 1;
       alerts += found.length;
-    }
   }
   return { snapshots, alerts, linked, scanned: products.rows.length, lastId };
 }
 
 /** Percorre o catálogo em lotes pelo id. A leitura do canal não publica anúncio. */
 export async function reconcileAll(read: ListingReader = defaultReader): Promise<{ snapshots: number; alerts: number; linked: number }> {
+  return await exclusiveWork('reconcile:catalog', () => reconcileAllUnlocked(read))
+    ?? { snapshots: 0, alerts: 0, linked: 0 };
+}
+
+async function reconcileAllUnlocked(read: ListingReader): Promise<{ snapshots: number; alerts: number; linked: number }> {
   let effectiveRead = read;
   let channels: readonly string[] = CHANNELS;
 
@@ -424,7 +444,7 @@ export async function reconcileAll(read: ListingReader = defaultReader): Promise
   let linked = 0;
   const page = 100;
   for (let guard = 0; guard < 1000; guard += 1) {
-    const result = await reconcileListings(effectiveRead, { limit: page, afterId, channels });
+    const result = await reconcileListingsUnlocked(effectiveRead, { limit: page, afterId, channels });
     snapshots += result.snapshots;
     alerts += result.alerts;
     linked += result.linked;

@@ -44,7 +44,7 @@ local minGap = tonumber(ARGV[2])
 local nextAt = tonumber(redis.call('GET', key) or '0')
 local scheduled = now
 if nextAt > now then
-  scheduled = nextAt
+  return nextAt - now
 end
 local updatedNext = scheduled + minGap
 local ttlMs = math.max(2000, updatedNext - now + 2000)
@@ -179,15 +179,18 @@ async function consumeDaily(callClass: BlingCallClass): Promise<{ state: BlingDa
       callClass === 'critical' ? '1' : '0',
       String(DAY_TTL_SECONDS)
     );
-    const row = Array.isArray(reply) ? reply : [1, 0, 'open'];
+    if (!Array.isArray(reply) || reply.length !== 3 || !['open', 'paused', 'exhausted'].includes(String(reply[2]))) {
+      throw new Error('invalid_daily_quota_reply');
+    }
+    const row = reply;
     const marker = String(row[2]);
     const state: BlingDailyState = marker === 'paused' || marker === 'exhausted' ? marker : 'open';
     return { state, used: Number(row[1]) || 0 };
   } catch (error) {
-    logger.warn('Contador diário do Bling no Redis indisponível. A cota segue neste processo.', {
+    logger.warn('Contador diário do Bling no Redis indisponível; envio suspenso.', {
       error: error instanceof Error ? error.message : String(error),
     });
-    return consumeLocal(callClass);
+    throw new Error('bling_rate_limiter_unavailable');
   }
 }
 
@@ -215,33 +218,34 @@ export async function notifyBlingGlobalPenalty(retryAfterMs: number): Promise<vo
 
 /** Uma vaga da cota global do Bling (`bling:rate_limit`). Sync, enriquecimento, reconciliação e OAuth passam por aqui. */
 export async function acquireBlingRequestSlot(callClass: BlingCallClass = 'bulk'): Promise<void> {
-  const gate = await consumeDaily(callClass);
-  if (gate.state !== 'open') throw new BlingDailyQuotaPausedError(gate.used, gate.state);
   const redis = sharedRedis();
   if (!redis) {
+    if (process.env.VITEST !== 'true') throw new Error('bling_rate_limiter_unavailable');
     await waitLocal();
-    return;
-  }
-  try {
-    const now = Date.now();
-    const reply = await redis.eval(
-      RESERVE_SLOT_SCRIPT,
-      1,
-      BLING_RATE_LIMIT_KEY,
-      String(now),
-      String(BLING_MIN_INTERVAL_MS)
-    );
-    const waitMs = Number(reply);
-    if (Number.isFinite(waitMs) && waitMs > 0) {
-      await sleep(waitMs);
+  } else {
+    try {
+      for (;;) {
+        const reply = await redis.eval(
+          RESERVE_SLOT_SCRIPT,
+          1,
+          BLING_RATE_LIMIT_KEY,
+          String(Date.now()),
+          String(BLING_MIN_INTERVAL_MS)
+        );
+        const waitMs = Number(reply);
+        if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error('invalid_slot_reply');
+        if (waitMs === 0) break;
+        await sleep(waitMs);
+      }
+    } catch (error) {
+      logger.error('Limitador global do Bling indisponível; envio suspenso.', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw new Error('bling_rate_limiter_unavailable');
     }
-    return;
-  } catch (error) {
-    logger.warn('Limitador global bling:rate_limit no Redis indisponível. Seguindo no limite local.', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    await waitLocal();
   }
+  const gate = await consumeDaily(callClass);
+  if (gate.state !== 'open') throw new BlingDailyQuotaPausedError(gate.used, gate.state);
 }
 
 /** Implementação de `ScheduledLimiter` respaldada por `bling:rate_limit` no Redis. */

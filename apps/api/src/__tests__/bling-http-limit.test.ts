@@ -27,6 +27,31 @@ describe('cota global do Bling', () => {
     expect(takeBlingSlot(now + 1000).ok).toBe(true);
   });
 
+  it('recusa envio quando o Redis compartilhado falha', async () => {
+    resetBlingRequestSlotsForTests();
+    setBlingSlotRedisForTests({ eval: async () => { throw new Error('redis offline'); } });
+    await expect(acquireBlingRequestSlot()).rejects.toThrow('bling_rate_limiter_unavailable');
+    resetBlingRequestSlotsForTests();
+  });
+
+  it('revalida o slot após esperar e não ignora penalidade introduzida durante a espera', async () => {
+    resetBlingRequestSlotsForTests();
+    let checks = 0;
+    let counted = 0;
+    setBlingSlotRedisForTests({ eval: async (_script, _keys, key) => {
+      if (String(key).startsWith('bling:http:day:')) {
+        counted += 1;
+        return [1, counted, 'open'];
+      }
+      checks += 1;
+      return checks < 3 ? 5 : 0;
+    } });
+    await acquireBlingRequestSlot();
+    expect(checks).toBe(3);
+    expect(counted).toBe(1);
+    resetBlingRequestSlotsForTests();
+  });
+
   it('pausa a fila em 80% da cota diária e reserva o resto para o token', () => {
     expect(BLING_DAILY_PAUSE_AT).toBe(Math.floor(BLING_DAILY_QUOTA * 0.8));
     expect(decideDailyQuota(BLING_DAILY_PAUSE_AT - 1, 'bulk')).toBe('open');
@@ -54,9 +79,9 @@ describe('cota global do Bling', () => {
           const now = Number(args[1]);
           const minGap = Number(args[2]);
           const nextAt = Number(store.get(key) ?? '0');
-          const scheduled = nextAt > now ? nextAt : now;
-          store.set(key, String(scheduled + minGap));
-          return scheduled - now;
+          if (nextAt > now) return nextAt - now;
+          store.set(key, String(now + minGap));
+          return 0;
         }
         const target = Number(args[1]);
         const current = Number(store.get(key) ?? '0');

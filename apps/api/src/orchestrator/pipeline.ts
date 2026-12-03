@@ -155,6 +155,10 @@ export async function upsertCatalogProduct(
     );
 
     const masterProductId = prodRes.rows[0]!.id;
+    if (!stale) {
+      await client.query(`UPDATE master_products SET erp_snapshot_complete = true, erp_snapshot_at = now(),
+        erp_enrichment_checked_at = NULL, erp_commerce_checked_at = NULL WHERE id = $1`, [masterProductId]);
+    }
     const variantIdsBySku: Record<string, string> = {};
 
     const axesRes = await client.query<{ id: string; canonical_name: string }>(

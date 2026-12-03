@@ -130,7 +130,7 @@ export interface ErpConnector {
   getPrice(productId: string): Promise<ErpPriceSnapshot>;
   listCatalogPage(page: number, pageSize: number): Promise<ErpCatalogPage>;
   pullCatalogProduct(externalId: string): Promise<unknown | null>;
-  readCommerce?(externalId: string): Promise<ErpCommerceSnapshot | null>;
+  readCommerce?(externalId: string, needs?: { price: boolean; stock: boolean }): Promise<ErpCommerceSnapshot | null>;
   fetchProductEnrichmentData(erpId: string): Promise<ErpProductEnrichmentData>;
   pullStockBalances?(externalIds: string[]): Promise<ErpStockBalance[]>;
   listChildIds?(parentId: string): Promise<string[]>;

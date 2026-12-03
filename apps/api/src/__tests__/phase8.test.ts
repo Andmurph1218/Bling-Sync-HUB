@@ -60,6 +60,19 @@ describe('Fase 8 — Guarda de Idempotência de Webhook WIG (HMAC Constante, INS
     setPool(null);
   });
 
+  it('preserva snapshot de cadastro quando chega evento de estoque', async () => {
+    const snapshot = { id: 900123, codigo: 'SNAP-900', tributacao: { ncm: '94051099' }, midia: { imagens: { externas: [{ link: 'https://orgbling.s3.amazonaws.com/a.jpg' }] } } };
+    await query(`INSERT INTO master_products (erp_id, erp_sku, bling_tipo, product_format, last_bling_snapshot)
+      VALUES ('900123', 'SNAP-900', 'P', 'S', $1)`, [JSON.stringify(snapshot)]);
+    const raw = JSON.stringify({ eventId: 'stock-snapshot', date: new Date().toISOString(), event: 'stock.updated', data: { produto: { id: 900123 }, saldoVirtualTotal: 5 } });
+    const accepted = await request(app).post('/webhooks/bling').set('Content-Type', 'application/json')
+      .set('X-Bling-Signature-256', signHmacSha256(raw, blingSecret)).send(raw);
+    expect(accepted.status).toBe(200);
+    await processWebhookEventById(accepted.body.webhookEventId);
+    const saved = await query<{ last_bling_snapshot: unknown }>(`SELECT last_bling_snapshot FROM master_products WHERE erp_id = '900123'`);
+    expect(saved.rows[0]?.last_bling_snapshot).toEqual(snapshot);
+  });
+
   it('1. Critério de saída: Assinatura inválida responde 401 sem persistir; assinatura válida grava SHA-256 antes do 200 e restart depois do 200 NÃO perde o evento', async () => {
     const rawBody = JSON.stringify({
       eventId: 'evt-wig-restart-01',

@@ -130,7 +130,7 @@ async function fetchEnrichmentWithResilience(
     } catch (error) {
       if (error instanceof ErpDailyQuotaPausedError) throw error;
       lastError = error;
-      if (!isRateLimitFailure(error) || attempt === 3) break;
+      if (!isRateLimitFailure(error) || (error as { status?: number })?.status === 429 || attempt === 3) break;
       const waitMs = jitteredRetryMs(attempt);
       await notifyErpRateLimitPenalty(waitMs);
       await new Promise((resolve) => setTimeout(resolve, waitMs));
@@ -147,6 +147,7 @@ export async function processEnrichmentBatch(
   erp: ErpConnector,
   afterErpId = ''
 ): Promise<{ processed: number; enriched: number; nextCursor: string | null }> {
+  const startedAt = new Date().toISOString();
   const rows = await query<{ id: string; erp_id: string }>(
     `SELECT id, erp_id
      FROM master_products
@@ -154,6 +155,7 @@ export async function processEnrichmentBatch(
        AND archived_at IS NULL
        AND trim(erp_id) <> ''
        AND erp_id > $1
+       AND (erp_enrichment_checked_at IS NULL OR erp_enrichment_checked_at < $3)
        AND (
          ncm IS NULL OR trim(ncm) = ''
          OR (
@@ -163,7 +165,7 @@ export async function processEnrichmentBatch(
        )
      ORDER BY erp_id ASC
      LIMIT $2`,
-    [afterErpId, ENRICHMENT_BATCH_SIZE]
+    [afterErpId, ENRICHMENT_BATCH_SIZE, new Date(Date.now() - 86_400_000).toISOString()]
   );
   let enriched = 0;
   const enrichedIds: string[] = [];
@@ -176,6 +178,8 @@ export async function processEnrichmentBatch(
         if (data.erpCategoryId !== undefined) {
           await client.query(`UPDATE master_products SET erp_category_id = $2, updated_at = now() WHERE id = $1`, [row.id, data.erpCategoryId]);
         }
+        await client.query(`UPDATE master_products SET erp_enrichment_checked_at = $2 WHERE id = $1
+          AND (last_bling_sync IS NULL OR last_bling_sync <= $2)`, [row.id, startedAt]);
         return imageSaved || ncmSaved || data.erpCategoryId !== undefined;
       });
       if (!wrote) continue;

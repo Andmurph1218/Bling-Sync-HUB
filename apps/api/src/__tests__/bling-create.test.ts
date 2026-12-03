@@ -54,6 +54,30 @@ describe('criação de produto no Bling', () => {
     });
   });
 
+  it.each([401, 403, 429, 500, 503])('não subdivide lote de estoque após erro global %s', async (status) => {
+    const reader = new ScriptedReader(() => ({ status, data: {} }));
+    await expect(reader.stock(['1', '2', '3'])).rejects.toThrow(String(status));
+    expect(reader.calls).toHaveLength(1);
+  });
+
+  it('subdivide estoque apenas quando o servidor rejeita o tamanho da URI', async () => {
+    const reader = new ScriptedReader((_method, path) => path.includes('&')
+      ? { status: 414, data: {} }
+      : { status: 200, data: { data: [{ produto: { id: path.endsWith('1') ? 1 : 2 }, depositos: [] }] } });
+    expect(await reader.stock(['1', '2'])).toHaveLength(2);
+    expect(reader.calls).toHaveLength(3);
+  });
+
+  it('não repete erros locais de autorização de cota', async () => {
+    const { ErpDailyQuotaPausedError } = await import('../connectors/rate-limit-port.js');
+    let calls = 0;
+    await expect(runBlingCall('GET', async () => {
+      calls += 1;
+      throw new ErpDailyQuotaPausedError(96_000, 'paused');
+    }, async () => undefined)).rejects.toBeInstanceOf(ErpDailyQuotaPausedError);
+    expect(calls).toBe(1);
+  });
+
   it('reconhece o SKU devolvido pelo filtro codigo', () => {
     expect(blingSkuAlreadyListed([{ codigo: 'sku-1' }], 'SKU-1')).toBe(true);
     expect(blingSkuAlreadyListed([{}], 'SKU-1')).toBe(true);
@@ -134,6 +158,22 @@ describe('criação de produto no Bling', () => {
     }, async () => undefined);
     expect(posts).toBe(1);
     expect(rejected.status).toBe(500);
+  });
+
+  it('expõe leitura JSON para scripts usando o mesmo leitor e valida respostas', async () => {
+    const reader = new ScriptedReader(() => ({ status: 200, data: { data: [1, 2] } }));
+    expect(await reader.readJson('/depositos')).toEqual({ data: [1, 2] });
+    expect(reader.calls).toEqual(['GET /depositos']);
+    const rejected = new ScriptedReader(() => ({ status: 403, data: {} }));
+    await expect(rejected.readJson('/depositos')).rejects.toThrow('403');
+  });
+
+  it('deduplica leituras simultâneas do mesmo produto entre leitores', async () => {
+    const first = new ScriptedReader(() => ({ status: 200, data: { data: { id: 98765 } } }));
+    const second = new ScriptedReader(() => ({ status: 200, data: { data: { id: 98765 } } }));
+    const results = await Promise.all([first.pull('98765'), second.pull('98765')]);
+    expect(results).toEqual([{ id: 98765 }, { id: 98765 }]);
+    expect(first.calls.length + second.calls.length).toBe(1);
   });
 
   it('não consulta estoque ao puxar o cadastro do produto', async () => {

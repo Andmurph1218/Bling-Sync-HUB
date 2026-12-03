@@ -14,7 +14,7 @@
 import { nuvemshopFetch } from '../connectors/nuvemshop/nuvemshop-http.js';
 import { getPool, query } from '../db/pool.js';
 import { OAuthTokenManager } from '../connectors/oauth-token-manager.js';
-import { sharedBlingRateLimiter } from '../connectors/bling/rate-limiter.js';
+import { LiveBlingCatalogReader } from '../connectors/bling/bling-erp.js';
 import { refreshBlingTokenViaHttp } from '../routes/oauth.js';
 import {
   runFullProductCatalogPipeline,
@@ -55,7 +55,6 @@ import {
 } from '../engines/iqre.js';
 import { VariantReadinessResult } from '../engines/cre.js';
 
-const BLING_BASE = 'https://api.bling.com.br/Api/v3';
 const ML_BASE = 'https://api.mercadolibre.com';
 const NS_BASE = 'https://api.nuvemshop.com.br/2025-03';
 const NS_STORE_ID = '6667412';
@@ -122,35 +121,10 @@ const summary = {
 
 let blingAccessToken: string | null = null;
 
-async function refreshBlingAccessToken(staleToken?: string): Promise<string> {
-  blingAccessToken = await tokenManager.getValidAccessToken('bling', refreshBlingTokenViaHttp, {
-    forceRefresh: true,
-    knownStaleAccessToken: staleToken,
-  });
-  return blingAccessToken;
-}
+const blingReader = new LiveBlingCatalogReader();
 
 async function blingGet<T>(_accessToken: string, path: string): Promise<T> {
-  return sharedBlingRateLimiter.schedule('full_enrich', async () => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(`${BLING_BASE}${path}`, {
-        headers: {
-          Authorization: `Bearer ${blingAccessToken}`,
-          Accept: 'application/json',
-        },
-      });
-      if (res.status === 401 && attempt === 0) {
-        await refreshBlingAccessToken(blingAccessToken ?? undefined);
-        continue;
-      }
-      if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`GET ${path} -> ${res.status}: ${text.slice(0, 300)}`);
-      }
-      return (await res.json()) as T;
-    }
-    throw new Error(`GET ${path} -> 401 persistente após refresh`);
-  });
+  return blingReader.readJson<T>(path);
 }
 
 async function mlGet<T>(accessToken: string, path: string): Promise<T> {

@@ -156,7 +156,7 @@ export class OAuthTokenManager {
     const refreshed = await this.refreshSingleFlight(
       provider,
       refreshFn,
-      options?.knownStaleAccessToken
+      options?.knownStaleAccessToken ?? (options?.forceRefresh ? (await this.getToken(provider))?.accessToken : undefined)
     );
     return refreshed.accessToken;
   }
@@ -225,8 +225,7 @@ export class OAuthTokenManager {
 
       // Se outra réplica já renovou enquanto aguardávamos o lock FOR UPDATE, não chama /oauth/token de novo
       if (
-        knownStaleAccessToken &&
-        currentAccess !== knownStaleAccessToken &&
+        (!knownStaleAccessToken || currentAccess !== knownStaleAccessToken) &&
         currentExpiresAt.getTime() - Date.now() > this.expiryBufferMs
       ) {
         return {

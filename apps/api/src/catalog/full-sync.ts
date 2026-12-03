@@ -1,13 +1,14 @@
 import { InboundProduct, InboundStockBalance, InboundVariant } from '../connectors/strategy/inbound.js';
 import { ErpConnector } from '../connectors/strategy/types.js';
 import { query } from '../db/pool.js';
+import { ErpDailyQuotaPausedError } from '../connectors/rate-limit-port.js';
 import { isAllowedImageHost, EnqueueImageCandidate } from '../engines/iqre.js';
 import { checklistForChannels } from './publish-preview.js';
 import { applyVariantStockBalancesFromBling, isNewerHubSync, runFullProductCatalogPipeline } from '../orchestrator/pipeline.js';
 import { StockBalanceItem } from '../contracts/mappers.js';
 
 const DEFAULT_PAGE_SIZE = 20;
-const STOCK_CHUNK = 20;
+const STOCK_CHUNK = 50;
 const MAX_PAGES = 5000;
 const MAX_ERRORS = 30;
 
@@ -115,6 +116,7 @@ export async function hydrateVariations(erp: ErpConnector, payload: InboundProdu
     try {
       child = asProduct(await erp.pullCatalogProduct(childId));
     } catch (error) {
+      if (error instanceof ErpDailyQuotaPausedError) throw error;
       await recordSyncFailure(childId, error);
       continue;
     }
@@ -201,8 +203,9 @@ export async function stockForBatch(
     ids.push(String(payload.id));
     for (const variation of payload.variacoes ?? []) ids.push(String(variation.id));
   }
-  for (let offset = 0; offset < ids.length; offset += STOCK_CHUNK) {
-    const chunk = ids.slice(offset, offset + STOCK_CHUNK);
+  const uniqueIds = [...new Set(ids)];
+  for (let offset = 0; offset < uniqueIds.length; offset += STOCK_CHUNK) {
+    const chunk = uniqueIds.slice(offset, offset + STOCK_CHUNK);
     const rows = await erp.pullStockBalances(chunk);
     for (const row of rows) {
       balances.set(row.externalId, row.raw as InboundStockBalance);
@@ -247,7 +250,8 @@ async function archiveVariationProduct(externalId: string): Promise<number> {
 /** Atualiza preço e estoque de um produto que já está no HUB, pelo SKU da variante. */
 export async function refreshMissingCommerce(
   erp: ErpConnector,
-  externalId: string
+  externalId: string,
+  stockAlreadyChecked = false
 ): Promise<{ price: number | null; stock: number | null }> {
   const current = await query<{ id: string; erp_sku: string | null; is_default: boolean; price: string | null; stock: string | null }>(
     `SELECT pv.id, pv.erp_sku, pv.is_default, pv.price::text AS price, pv.stock::text AS stock
@@ -257,7 +261,7 @@ export async function refreshMissingCommerce(
     [externalId]
   );
   if (current.rows.length === 0) return { price: null, stock: null };
-  const complete = current.rows.every((row) => Number(row.price) > 0 && row.stock !== null);
+  const complete = current.rows.every((row) => row.price !== null && Number(row.price) >= 0 && row.stock !== null);
   if (complete) {
     const priced = current.rows.find((row) => row.is_default) ?? current.rows[0];
     return {
@@ -266,10 +270,23 @@ export async function refreshMissingCommerce(
     };
   }
   if (!erp.readCommerce) return { price: null, stock: null };
+  const cooldown = await query<{ erp_commerce_checked_at: Date | string | null }>(
+    `SELECT erp_commerce_checked_at FROM master_products WHERE erp_id = $1`, [externalId]);
+  const checkedAt = cooldown.rows[0]?.erp_commerce_checked_at;
+  if (checkedAt && Date.now() - new Date(checkedAt).getTime() < 86_400_000) return { price: null, stock: null };
+  const startedAt = new Date();
   let snapshot: Awaited<ReturnType<NonNullable<ErpConnector['readCommerce']>>>;
   try {
-    snapshot = await erp.readCommerce(externalId);
+    snapshot = await erp.readCommerce(externalId, {
+      price: current.rows.some((row) => row.price === null || Number(row.price) < 0),
+      stock: !stockAlreadyChecked && current.rows.some((row) => row.stock === null),
+    });
+    await query(`UPDATE master_products SET erp_commerce_checked_at = $2 WHERE erp_id = $1
+      AND (last_bling_sync IS NULL OR last_bling_sync <= $2)`, [externalId, startedAt.toISOString()]);
   } catch {
+    await query(`UPDATE master_products SET erp_commerce_checked_at = $2 WHERE erp_id = $1
+      AND (last_bling_sync IS NULL OR last_bling_sync <= $3)`,
+      [externalId, new Date(startedAt.getTime() - 23 * 3_600_000).toISOString(), startedAt.toISOString()]);
     return { price: null, stock: null };
   }
   if (!snapshot) return { price: null, stock: null };
@@ -277,11 +294,12 @@ export async function refreshMissingCommerce(
     `SELECT last_bling_sync FROM master_products WHERE erp_id = $1`,
     [externalId]
   );
-  const stale = isNewerHubSync(snapshot.changedAt, stamp.rows[0]?.last_bling_sync ?? null);
+  const observedAt = snapshot.changedAt ?? startedAt;
+  const stale = isNewerHubSync(observedAt, stamp.rows[0]?.last_bling_sync ?? null);
   let price: number | null = null;
   for (const line of snapshot.lines) {
     if (stale) break;
-    if (line.price === null || line.price <= 0) continue;
+    if (line.price === null || line.price < 0) continue;
     const target = current.rows.find((row) => (row.erp_sku ?? '').trim() === line.sku)
       ?? current.rows.find((row) => row.is_default)
       ?? current.rows[0];
@@ -294,7 +312,7 @@ export async function refreshMissingCommerce(
   }
   const balances = new Map<string, InboundStockBalance>();
   for (const balance of snapshot.balances) balances.set(balance.externalId, balance.raw as InboundStockBalance);
-  await refreshStoredStock(balances, snapshot.sku, snapshot.changedAt);
+  await refreshStoredStock(balances, snapshot.sku, observedAt);
   const stockRow = await query<{ stock: string | null }>(
     `SELECT pv.stock::text AS stock
      FROM product_variants pv
@@ -305,6 +323,43 @@ export async function refreshMissingCommerce(
     [externalId]
   );
   return { price, stock: stockRow.rows[0]?.stock == null ? null : Number(stockRow.rows[0].stock) };
+}
+
+export async function refreshMissingCommerceBatch(
+  erp: ErpConnector,
+  externalIds: string[]
+): Promise<Map<string, { price: number | null; stock: number | null }>> {
+  const ids = [...new Set(externalIds)];
+  const result = new Map<string, { price: number | null; stock: number | null }>();
+  if (ids.length === 0) return result;
+  const placeholders = ids.map((_, index) => `$${index + 1}`).join(', ');
+  const missing = await query<{ erp_id: string; bling_variant_id: string | null; is_default: boolean }>(
+    `SELECT mp.erp_id, pv.bling_variant_id, pv.is_default FROM master_products mp
+     JOIN product_variants pv ON pv.master_product_id = mp.id
+     WHERE mp.erp_id IN (${placeholders}) AND pv.stock IS NULL
+       AND (mp.erp_commerce_checked_at IS NULL OR mp.erp_commerce_checked_at < $${ids.length + 1})`,
+    [...ids, new Date(Date.now() - 86_400_000).toISOString()]);
+  const stockIds = [...new Set(missing.rows.flatMap((row) => {
+    const id = row.bling_variant_id ?? (row.is_default ? row.erp_id : null);
+    return id ? [id] : [];
+  }))];
+  const stockChecked = new Set<string>();
+  if (erp.pullStockBalances && stockIds.length > 0) {
+    const observedAt = new Date();
+    const balances = new Map<string, InboundStockBalance>();
+    for (let index = 0; index < stockIds.length; index += STOCK_CHUNK) {
+      for (const row of await erp.pullStockBalances(stockIds.slice(index, index + STOCK_CHUNK))) {
+        balances.set(row.externalId, row.raw as InboundStockBalance);
+      }
+    }
+    await refreshStoredStock(balances, '', observedAt);
+    for (const id of ids) {
+      const rows = missing.rows.filter((row) => row.erp_id === id);
+      if (rows.length > 0 && rows.every((row) => row.bling_variant_id || row.is_default)) stockChecked.add(id);
+    }
+  }
+  for (const id of ids) result.set(id, await refreshMissingCommerce(erp, id, stockChecked.has(id)));
+  return result;
 }
 
 async function refreshStoredStock(
@@ -420,6 +475,7 @@ export async function runFullCatalogSync(erp: ErpConnector, hooks: FullSyncHooks
           await hydrateVariations(erp, payload);
           batch.push(payload);
         } catch (error) {
+      if (error instanceof ErpDailyQuotaPausedError) throw error;
           await recordSyncFailure(externalId, error);
           note(report, `${externalId}: ${error instanceof Error ? error.message : String(error)}`, true);
         }
@@ -435,6 +491,7 @@ export async function runFullCatalogSync(erp: ErpConnector, hooks: FullSyncHooks
           report.stockUpdated += await refreshStoredStock(existingBalances);
         }
       } catch (error) {
+      if (error instanceof ErpDailyQuotaPausedError) throw error;
         note(report, `saldos: ${error instanceof Error ? error.message : String(error)}`, false);
       }
 
@@ -452,6 +509,7 @@ export async function runFullCatalogSync(erp: ErpConnector, hooks: FullSyncHooks
             savedIds.push(saved.masterProductId);
           }
         } catch (error) {
+      if (error instanceof ErpDailyQuotaPausedError) throw error;
           note(report, `${payload.codigo}: ${error instanceof Error ? error.message : String(error)}`, true);
         }
         publish();
@@ -492,6 +550,7 @@ export async function runFullCatalogSync(erp: ErpConnector, hooks: FullSyncHooks
     report.catalogDone = catalogDone;
     report.status = catalogDone ? 'done' : 'running';
   } catch (error) {
+      if (error instanceof ErpDailyQuotaPausedError) throw error;
     report.status = 'failed';
     note(report, error instanceof Error ? error.message : String(error), true);
   }
@@ -511,6 +570,11 @@ export function startFullCatalogSync(erp: ErpConnector): { started: boolean; rep
     .then((report) => {
       currentReport = report;
       return report;
+    })
+    .catch((error: unknown) => {
+      currentReport = { ...currentReport, status: 'failed', finishedAt: new Date().toISOString(),
+        errors: [...currentReport.errors, error instanceof Error ? error.message : String(error)] };
+      return currentReport;
     })
     .finally(() => {
       running = null;
