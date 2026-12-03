@@ -142,6 +142,126 @@ test('auditoria ERP: erro de sincronização preserva os vínculos visíveis', a
   await expect(page.getByRole('cell', { name: '123456', exact: true })).toBeVisible();
 });
 
+const creItem = {
+  id: 'atl-local', erpId: '16325751328', sku: 'ATL-389', name: 'Protetor Contra Surtos Mpd-p2 150v Intelli-strorm', brand: 'Intelli', typeLabel: 'Simples',
+  price: 300, promotionalPrice: null, stock: 3, coverUrl: null, channels: [], archived: false,
+  checklist: { percent: 100, ready: true, tone: 'green', items: [] },
+  integrations: [{ platform: 'nuvemshop', visual: 'attention', label: 'Vinculado com Pendência', tooltip: 'Vinculado com pendências de canal. Prontidão CRE Nuvemshop: 72%.', percent: 100, ready: true, blockers: [] }],
+  readiness: {
+    nuvemshop: { score: 72, calculatedAt: '2026-12-03T06:00:00Z', variantsTotal: 1, variantsScored: 1, canCreate: true, blockers: [], improvements: [{ code: 'complete_ns_seo', description: 'Preencher keywords (tags), meta_description e seo_slug para SEO na Nuvemshop', potentialGain: 25 }] },
+    mercadolivre: { score: 76, calculatedAt: '2026-12-03T06:00:00Z', variantsTotal: 1, variantsScored: 1, canCreate: false, blockers: [{ code: 'ml_category_not_verified', title: 'Categoria do Mercado Livre não verificada' }], improvements: [] },
+  },
+};
+
+async function catalogFixtures(page: Page, theme: 'light' | 'dark', missing = false, fail = false) {
+  await fixtures(page, theme);
+  let item = missing ? { ...creItem, readiness: {
+    nuvemshop: { ...creItem.readiness.nuvemshop, score: null, variantsScored: 0, canCreate: null, improvements: [] },
+    mercadolivre: { ...creItem.readiness.mercadolivre, score: null, variantsScored: 0, canCreate: null, blockers: [] },
+  } } : creItem;
+  await page.route('**/api/catalog/products**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/recalculate-readiness')) {
+      expect(request.method()).toBe('POST');
+      if (fail) return route.fulfill({ status: 503, json: { error: 'calculation_unavailable' } });
+      item = creItem;
+      return route.fulfill({ json: { item, readiness: [], notes: [] } });
+    }
+    if (path !== '/api/catalog/products') return route.fulfill({ json: { variants: [] } });
+    return route.fulfill({ json: { items: [item], total: 1, counts: { todos: 1, publicados: 1, completude: 0, rejeitados: 0, arquivados: 0, ready: 1 } } });
+  });
+  return item;
+}
+
+for (const theme of ['light', 'dark'] as const) {
+  for (const width of [390, 720, 1440]) {
+    test(`catálogo CRE ${theme} ${width}px: separa HUB, canal e melhorias`, async ({ page }) => {
+      await catalogFixtures(page, theme);
+      await page.setViewportSize({ width, height: width === 720 ? 500 : 1000 });
+      await page.goto(`${base}/catalogo`);
+      await expect(page.getByRole('button', { name: 'Ordenar por Completude HUB' })).toBeVisible();
+      const row = page.getByRole('row').filter({ hasText: 'ATL-389' });
+      await expect(row).toContainText('100%');
+      await row.getByRole('button', { name: /Vinculado com Pendência/ }).click();
+      const drawer = page.getByRole('dialog', { name: 'Status de integração' });
+      await expect(drawer.getByText('Completude HUB: 100%', { exact: true })).toBeVisible();
+      await expect(drawer.getByText('Prontidão CRE Nuvemshop: 72%', { exact: true })).toBeVisible();
+      await expect(drawer.getByText('Prontidão CRE Mercado Livre: 76%', { exact: true })).toBeVisible();
+      await expect(drawer).toContainText('Preencher tags, meta description e slug');
+      await expect(drawer).toContainText('Categoria do Mercado Livre não verificada');
+      await expect(drawer).toContainText('Ele é independente da Completude HUB.');
+      await expect(drawer.getByRole('link', { name: 'Ver cadastro do produto' })).toHaveAttribute('href', '/catalogo/16325751328?aba=geral');
+      if (width === 720) {
+        const mlScore = drawer.getByText('Prontidão CRE Mercado Livre: 76%', { exact: true });
+        await mlScore.scrollIntoViewIfNeeded();
+        await expect(mlScore).toBeInViewport();
+        const recalculate = drawer.getByRole('button', { name: 'Recalcular CRE', exact: true });
+        await recalculate.scrollIntoViewIfNeeded();
+        await expect(recalculate).toBeInViewport();
+      }
+      await expect(drawer.getByText('Nada pendente neste canal.')).toHaveCount(0);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+      expect(axe.violations.map(issue => ({ id: issue.id, targets: issue.nodes.map(node => node.target) }))).toEqual([]);
+      await page.screenshot({ path: `test-results/catalog-cre-${theme}-${width}.png`, fullPage: true });
+    });
+  }
+}
+
+test('catálogo sem CRE: calcula localmente e atualiza o drawer aberto sem inventar 100', async ({ page }) => {
+  await catalogFixtures(page, 'light', true);
+  await page.goto(`${base}/catalogo`);
+  await page.getByRole('row').filter({ hasText: 'ATL-389' }).getByRole('button', { name: /Vinculado com Pendência/ }).click();
+  const drawer = page.getByRole('dialog', { name: 'Status de integração' });
+  await expect(drawer.getByText('Aguardando avaliação CRE', { exact: true })).toHaveCount(2);
+  await expect(drawer.getByText('Prontidão CRE Nuvemshop: 100%')).toHaveCount(0);
+  const posted = page.waitForRequest(request => request.url().endsWith('/atl-local/recalculate-readiness') && request.method() === 'POST');
+  await drawer.getByRole('button', { name: 'Calcular Agora', exact: true }).click();
+  await posted;
+  await expect(drawer.getByText('Prontidão CRE Nuvemshop: 72%', { exact: true })).toBeVisible();
+  await expect(drawer.getByText('Aguardando avaliação CRE', { exact: true })).toHaveCount(0);
+});
+
+test('catálogo CRE: polling anterior ao recálculo não substitui a nota recém-calculada', async ({ page }) => {
+  const initial = await catalogFixtures(page, 'light', true);
+  await page.goto(`${base}/catalogo`);
+  await page.getByRole('row').filter({ hasText: 'ATL-389' }).getByRole('button', { name: /Vinculado com Pendência/ }).click();
+  const drawer = page.getByRole('dialog', { name: 'Status de integração' });
+  await expect(drawer.getByText('Aguardando avaliação CRE', { exact: true })).toHaveCount(2);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let pollingStarted = false;
+  await page.route('**/api/catalog/products?**', async route => {
+    pollingStarted = true;
+    await gate;
+    await route.fulfill({ json: { items: [initial], total: 1, counts: { todos: 1, publicados: 1, completude: 0, rejeitados: 0, arquivados: 0, ready: 1 } } });
+  }, { times: 1 });
+  try {
+    await expect.poll(() => pollingStarted, { timeout: 15000 }).toBe(true);
+    await drawer.getByRole('button', { name: 'Calcular Agora', exact: true }).click();
+    await expect(drawer.getByText('Prontidão CRE Nuvemshop: 72%', { exact: true })).toBeVisible();
+    const response = page.waitForResponse(res => new URL(res.url()).pathname === '/api/catalog/products');
+    release();
+    await (await response).finished();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect(drawer.getByText('Prontidão CRE Nuvemshop: 72%', { exact: true })).toBeVisible();
+  } finally {
+    release();
+  }
+});
+
+test('catálogo CRE: erro preserva a ausência de avaliação e permite tentar novamente', async ({ page }) => {
+  await catalogFixtures(page, 'dark', true, true);
+  await page.goto(`${base}/catalogo`);
+  await page.getByRole('row').filter({ hasText: 'ATL-389' }).getByRole('button', { name: /Vinculado com Pendência/ }).click();
+  const drawer = page.getByRole('dialog', { name: 'Status de integração' });
+  await drawer.getByRole('button', { name: 'Calcular Agora', exact: true }).click();
+  await expect(drawer.getByRole('alert')).toContainText('Não foi possível calcular o CRE');
+  await expect(drawer.getByText('Aguardando avaliação CRE', { exact: true })).toHaveCount(2);
+  await expect(drawer.getByRole('button', { name: 'Calcular Agora', exact: true })).toBeEnabled();
+});
+
 test('movimento reduzido: barras instantâneas e toast responsivo', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.setViewportSize({ width: 390, height: 844 });

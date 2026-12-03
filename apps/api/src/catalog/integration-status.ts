@@ -27,6 +27,70 @@ export interface ChannelIntegrationView {
   blockers: ChannelBlocker[];
 }
 
+export interface ChannelReadinessRow {
+  score_ns: number | null;
+  score_ml: number | null;
+  publishable_ns: boolean | null;
+  publishable_ml: boolean | null;
+  calculated_at: Date | string | null;
+  blockers: unknown;
+  top_improvements: unknown;
+}
+
+export interface ChannelReadinessView {
+  score: number | null;
+  calculatedAt: string | null;
+  variantsTotal: number;
+  variantsScored: number;
+  canCreate: boolean | null;
+  blockers: Array<{ code: string; title: string }>;
+  improvements: Array<{ channel: CatalogChannel; code: string; description: string; potentialGain: number }>;
+}
+
+const CRE_BLOCKER_TITLE: Record<string, string> = {
+  ncm_invalid_or_risk: 'NCM inválido ou com risco fiscal',
+  ean_invalid_or_risk: 'EAN inválido ou com risco fiscal',
+  price_zero_or_negative: 'Preço precisa ser maior que zero',
+  ns_category_not_mapped: 'Categoria sem vínculo com a Nuvemshop',
+  ml_category_not_verified: 'Categoria do Mercado Livre não verificada',
+  score_ml_below_50: 'Prontidão CRE Mercado Livre abaixo do mínimo de 50%',
+  score_ns_below_45: 'Prontidão CRE Nuvemshop abaixo do mínimo de 45%',
+};
+
+export function describeChannelReadiness(rows: readonly ChannelReadinessRow[], platform: CatalogChannel): ChannelReadinessView {
+  const scoreKey = platform === 'nuvemshop' ? 'score_ns' : 'score_ml';
+  const publishableKey = platform === 'nuvemshop' ? 'publishable_ns' : 'publishable_ml';
+  const scored = rows.filter((row) => typeof row[scoreKey] === 'number' && Number.isFinite(row[scoreKey]) && row[scoreKey]! >= 0 && row[scoreKey]! <= 100);
+  const complete = rows.length > 0 && scored.length === rows.length;
+  const codes = new Set<string>();
+  const improvements = new Map<string, ChannelReadinessView['improvements'][number]>();
+  for (const row of scored) {
+    for (const code of Array.isArray(row.blockers) ? row.blockers : []) {
+      if (typeof code !== 'string') continue;
+      if ((code.startsWith('ml_') || code.startsWith('score_ml_')) && platform !== 'mercadolivre') continue;
+      if ((code.startsWith('ns_') || code.startsWith('score_ns_')) && platform !== 'nuvemshop') continue;
+      codes.add(code);
+    }
+    for (const item of Array.isArray(row.top_improvements) ? row.top_improvements : []) {
+      if (!item || item.channel !== platform || typeof item.code !== 'string' || typeof item.description !== 'string') continue;
+      improvements.set(`${item.code}:${item.description}`, {
+        channel: platform, code: item.code, description: item.description,
+        potentialGain: typeof item.potentialGain === 'number' ? item.potentialGain : 0,
+      });
+    }
+  }
+  const dates = scored.map((row) => row.calculated_at ? new Date(row.calculated_at).getTime() : NaN).filter(Number.isFinite);
+  return {
+    score: complete ? Math.min(...scored.map((row) => row[scoreKey]!)) : null,
+    calculatedAt: dates.length ? new Date(Math.min(...dates)).toISOString() : null,
+    variantsTotal: rows.length,
+    variantsScored: scored.length,
+    canCreate: complete ? scored.every((row) => row[publishableKey] === true) && codes.size === 0 : null,
+    blockers: [...codes].map((code) => ({ code, title: CRE_BLOCKER_TITLE[code] ?? 'Pendência registrada pelo CRE; recalcule para atualizar o diagnóstico' })),
+    improvements: [...improvements.values()],
+  };
+}
+
 const LABEL: Record<IntegrationVisual, string> = {
   connected: 'Conectado',
   pending: 'Pendente',
@@ -60,6 +124,7 @@ export function describeChannelIntegration(input: {
   linkStatus: string | null;
   sendRequested: boolean;
   checklist: ChecklistResult;
+  readinessScore?: number | null;
 }): ChannelIntegrationView {
   const failing = input.checklist.items.filter((item) => !item.ok);
   // Um título por pendência: códigos diferentes que explicam a mesma coisa não
@@ -81,7 +146,8 @@ export function describeChannelIntegration(input: {
   const critical = blockers.filter((item) => item.code === 'sku' || item.code === 'ncm');
   const linked = isChannelLinked(input.linkStatus);
   const ncmBlocked = failing.some((item) => item.code === 'ncm' || item.code === 'ncm_approval');
-  const incomplete = failing.length > 0;
+  const creIncomplete = input.readinessScore !== null && input.readinessScore !== undefined && input.readinessScore < 80;
+  const incomplete = failing.length > 0 || creIncomplete;
 
   let visual: IntegrationVisual;
   if (linked && incomplete) visual = 'attention';
@@ -91,7 +157,9 @@ export function describeChannelIntegration(input: {
   else if (!input.sendRequested) visual = 'absent';
   else visual = 'pending';
 
-  const tooltip = visual === 'attention'
+  const tooltip = visual === 'attention' && creIncomplete && failing.length === 0
+    ? `Vinculado com pendências de canal. Prontidão CRE ${input.platform === 'nuvemshop' ? 'Nuvemshop' : 'Mercado Livre'}: ${input.readinessScore}%.`
+    : visual === 'attention'
     ? ncmBlocked
       ? 'Integrado ao canal, com pendência fiscal de NCM.'
       : `Integrado ao canal, com completude em ${input.checklist.percent}%.`

@@ -16,7 +16,7 @@ import {
   evaluateCatalogChecklist,
 } from './completeness.js';
 import { ACTIVE_CATALOG_CHANNELS, MERCADO_LIVRE_ACTIVE } from '../config/channels.js';
-import { ChannelIntegrationView, describeChannelIntegration } from './integration-status.js';
+import { ChannelIntegrationView, ChannelReadinessRow, ChannelReadinessView, describeChannelIntegration, describeChannelReadiness } from './integration-status.js';
 import { productsWithSellerWarehouse } from './warehouse-stock.js';
 
 export type CatalogTab =
@@ -66,6 +66,7 @@ export interface CatalogListItem {
   coverUrl: string | null;
   channels: Array<{ platform: CatalogChannel; state: 'published' | 'pending' | 'rejected' | 'absent' }>;
   integrations: ChannelIntegrationView[];
+  readiness: Record<CatalogChannel, ChannelReadinessView>;
   checklist: ChecklistResult;
   archived: boolean;
   published: boolean;
@@ -485,6 +486,21 @@ export async function listCatalog(input: {
 
   const ids = productRows.rows.map((row) => row.id);
   const placeholders = ids.map((_, index) => `$${index + 1}`).join(', ');
+  const readinessRows = ids.length
+    ? await query<ChannelReadinessRow & { master_product_id: string }>(
+        `SELECT pv.master_product_id, s.score_ns, s.score_ml, s.publishable_ns, s.publishable_ml,
+                s.calculated_at, s.blockers, s.top_improvements
+         FROM product_variants pv
+         LEFT JOIN channel_readiness_scores s ON s.variant_id = pv.id AND s.master_product_id = pv.master_product_id
+         WHERE pv.is_active = true AND pv.master_product_id IN (${placeholders})`, ids
+      )
+    : { rows: [] };
+  const readinessByProduct = new Map<string, ChannelReadinessRow[]>();
+  for (const row of readinessRows.rows) {
+    const rows = readinessByProduct.get(row.master_product_id) ?? [];
+    rows.push(row);
+    readinessByProduct.set(row.master_product_id, rows);
+  }
   const variantRows = ids.length
     ? await query<VariantRow>(
         `SELECT master_product_id, is_default, updated_at, erp_sku,
@@ -747,6 +763,11 @@ export async function listCatalog(input: {
       channels: [...ACTIVE_CATALOG_CHANNELS],
     });
     const productLinks = linksByProduct.get(row.id) ?? [];
+    const scoreRows = readinessByProduct.get(row.id) ?? [];
+    const readiness = {
+      nuvemshop: describeChannelReadiness(scoreRows, 'nuvemshop'),
+      mercadolivre: describeChannelReadiness(scoreRows, 'mercadolivre'),
+    };
     const promo = num(row.promotional_price);
     const integrations = activeChannels.map((platform) => {
       const channelChecklist = evaluateCatalogChecklist({
@@ -773,6 +794,7 @@ export async function listCatalog(input: {
         linkStatus: link?.sync_status ?? null,
         sendRequested: sendKeys.has(`${row.id}:${platform}`),
         checklist: channelChecklist,
+        readinessScore: readiness[platform].score,
       });
     });
     return {
@@ -790,6 +812,7 @@ export async function listCatalog(input: {
       coverUrl: coverByProduct.get(row.id) ?? null,
       channels: activeChannels.map((platform) => channelBadge(platform, productLinks, isRejected)),
       integrations,
+      readiness,
       checklist,
       archived: row.archived_at !== null,
       published: isPublished,

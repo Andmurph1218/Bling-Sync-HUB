@@ -218,6 +218,35 @@ describe('P1 — catálogo no banco', () => {
     expect(home.body.cards.incomplete.value).toBe(list.body.counts.completude);
   }, 20000);
 
+  it('retorna HUB 100 e CRE NS 72 da variante ativa sem recalcular nem promover score ausente', async () => {
+    const id = (await query<{ id: string }>(`INSERT INTO master_products
+      (erp_id,erp_sku,ncm_status,ncm_fiscal_risk,erp_category_id)
+      VALUES ('cre-catalog','ATL-389-CRE','valid',false,'cre-category') RETURNING id`)).rows[0].id;
+    await query(`INSERT INTO erp_category_mappings (erp_provider,erp_category_id,channel,channel_category_id)
+      VALUES ('bling','cre-category','nuvemshop','41784410')`);
+    await query(`INSERT INTO product_images (master_product_id,source_url,url_normalized,source_platform,is_cover_eligible,rights_status)
+      VALUES ($1,'https://img.local/cre.jpg','https://img.local/cre.jpg','bling',true,'owned')`, [id]);
+    const active = (await query<{ id: string }>(`INSERT INTO product_variants
+      (master_product_id,erp_sku,is_default,is_active,price,ean_status) VALUES ($1,'ATL-389-CRE',true,true,300,'valid') RETURNING id`, [id])).rows[0].id;
+    const inactive = (await query<{ id: string }>(`INSERT INTO product_variants
+      (master_product_id,erp_sku,is_default,is_active,price) VALUES ($1,'CRE-INACTIVE',false,false,1) RETURNING id`, [id])).rows[0].id;
+    const improvements = [{ channel: 'nuvemshop', code: 'complete_ns_seo', description: 'Preencher tags, meta description e slug', potentialGain: 25 }];
+    for (const [variant, ns] of [[active, 72], [inactive, 0]] as const) {
+      await query(`INSERT INTO channel_readiness_scores
+        (master_product_id,variant_id,score_bling,score_ml,score_ns,publishable_bling,publishable_ml,publishable_ns,blockers,top_improvements)
+        VALUES ($1,$2,99,76,$3,true,true,true,$4,$5)`, [id, variant, ns, JSON.stringify(['ml_category_not_verified']), JSON.stringify(improvements)]);
+    }
+    const input = { tab: 'todos' as const, sku: 'ATL-389-CRE', name: '', brand: '', page: 1, pageSize: 50 };
+    const item = (await listCatalog(input)).items[0];
+    expect(item.checklist.percent).toBe(100);
+    expect(item.readiness.nuvemshop).toMatchObject({ score: 72, variantsTotal: 1, variantsScored: 1, improvements });
+    expect(item.readiness.mercadolivre).toMatchObject({ score: 76, canCreate: false });
+    expect((await query(`SELECT count(*)::int AS count FROM channel_readiness_history WHERE master_product_id=$1`, [id])).rows[0].count).toBe(0);
+    await query(`INSERT INTO product_variants (master_product_id,erp_sku,is_active,is_default,price)
+      VALUES ($1,'CRE-UNEVALUATED',true,false,1)`, [id]);
+    expect((await listCatalog(input)).items[0].readiness.nuvemshop).toMatchObject({ score: null, variantsTotal: 2, variantsScored: 1 });
+  });
+
   it('mapa verde materializa atributos no payload e manual não entra', async () => {
     const category = await query<{ id: string }>(
       `INSERT INTO hub_categories (name) VALUES ('Lâmpadas') RETURNING id`

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { AlertTriangle, ArrowUp, ArrowUpDown, ImageOff, MoreVertical, PackageOpen, Pencil, Play, Plus, Search, SlidersHorizontal } from 'lucide-react';
@@ -96,6 +96,16 @@ interface ChannelIntegration {
   blockers: Array<{ code: string; title: string; fixHref: string; where: 'erp' | 'hub' }>;
 }
 
+interface ChannelReadiness {
+  score: number | null;
+  calculatedAt: string | null;
+  variantsTotal: number;
+  variantsScored: number;
+  canCreate: boolean | null;
+  blockers: Array<{ code: string; title: string }>;
+  improvements: Array<{ code: string; description: string; potentialGain: number }>;
+}
+
 interface CatalogItem {
   id: string;
   erpId: string;
@@ -110,6 +120,7 @@ interface CatalogItem {
   coverUrl: string | null;
   channels: Array<{ platform: 'mercadolivre' | 'nuvemshop'; state: 'published' | 'pending' | 'rejected' | 'absent' }>;
   integrations?: ChannelIntegration[];
+  readiness?: Partial<Record<ChannelIntegration['platform'], ChannelReadiness>>;
   checklist: { percent: number; ready: boolean; tone: 'green' | 'amber' | 'red'; items: ChecklistItem[] };
   archived: boolean;
 }
@@ -298,11 +309,14 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
   const [applied, setApplied] = useState({ sku: initialSku, name: '', brand: '' });
   const [page, setPage] = useState(1);
   const [data, setData] = useState<CatalogPayload | null>(null);
+  const catalogVersion = useRef(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [channelFocus, setChannelFocus] = useState<{ item: CatalogItem; platform: ChannelIntegration['platform'] } | null>(null);
+  const [recalculating, setRecalculating] = useState<string | null>(null);
+  const [readinessError, setReadinessError] = useState<{ id: string; message: string } | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [openVariants, setOpenVariants] = useState<Record<string, VariantRow[] | 'loading'>>({});
   const [lookupOpen, setLookupOpen] = useState(false);
@@ -335,6 +349,7 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
   } | null>(null);
 
   const load = useCallback(async (quiet = false) => {
+    const version = catalogVersion.current;
     if (!quiet) setLoading(true);
     try {
       const params = new URLSearchParams({
@@ -349,10 +364,11 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
         sortOrder,
       });
       const payload = await apiFetch<CatalogPayload>(`/api/catalog/products?${params.toString()}`);
+      if (version !== catalogVersion.current) return;
       setData(payload);
       setError(null);
     } catch {
-      if (!quiet) {
+      if (!quiet && version === catalogVersion.current) {
         setData(null);
         setError('Não foi possível ler o catálogo. Nenhum produto de exemplo é exibido.');
       }
@@ -426,6 +442,24 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
       setOpenVariants((prev) => ({ ...prev, [item.erpId]: payload.variants }));
     } catch {
       setOpenVariants((prev) => ({ ...prev, [item.erpId]: [] }));
+    }
+  };
+
+  const recalculateReadiness = async (item: CatalogItem) => {
+    if (recalculating) return;
+    setRecalculating(item.id);
+    setReadinessError(null);
+    try {
+      const result = await apiFetch<{ item: CatalogItem }>(
+        `/api/catalog/products/${encodeURIComponent(item.id)}/recalculate-readiness`, { method: 'POST' }
+      );
+      catalogVersion.current++;
+      setData((current) => current ? { ...current, items: current.items.map((row) => row.id === item.id ? result.item : row) } : current);
+      setChannelFocus((current) => current?.item.id === item.id ? { ...current, item: result.item } : current);
+    } catch {
+      setReadinessError({ id: item.id, message: 'Não foi possível calcular o CRE. Os dados exibidos foram preservados; tente novamente.' });
+    } finally {
+      setRecalculating(null);
     }
   };
 
@@ -549,7 +583,7 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
               setStockNotice(null);
               setCreatedBlingId(null);
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-text-primary hover:bg-emerald-500"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
           >
             <Plus className="h-3.5 w-3.5" />
             Produto
@@ -739,7 +773,7 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
                     }}
                     className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
                       tab === item.id
-                        ? 'border-sky-500/40 bg-sky-500/15 text-sky-100'
+                        ? 'border-sky-500/40 bg-sky-500/15 text-sky-900 dark:text-sky-100'
                         : 'border-border-color text-text-muted'
                     }`}
                   >
@@ -839,7 +873,7 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
                       <th className="px-2 py-1.5">Promo</th>
                       <th className="px-2 py-1.5">Integrado</th>
                       <th className="px-2 py-1.5" aria-sort={sortBy === 'completeness' ? (sortOrder === 'asc' ? 'ascending' : 'descending') : 'none'}>
-                        <SortHeader label="Completude" column="completeness" sortBy={sortBy} sortOrder={sortOrder} onSort={applySort} />
+                        <SortHeader label="Completude HUB" column="completeness" sortBy={sortBy} sortOrder={sortOrder} onSort={applySort} />
                       </th>
                       <th className="px-2 py-1.5">Ações</th>
                     </tr>
@@ -990,46 +1024,91 @@ export function CatalogScreen({ lockedTab }: { lockedTab?: 'completude' }) {
       </div>
 
       {channelFocus && (() => {
-        const focus = channelFocus.item.integrations?.find((channel) => channel.platform === channelFocus.platform);
+        const focusItem = data?.items.find((item) => item.id === channelFocus.item.id) ?? channelFocus.item;
+        const focus = focusItem.integrations?.find((channel) => channel.platform === channelFocus.platform);
         const channelName = CHANNEL_LABEL[channelFocus.platform] ?? channelFocus.platform;
+        const missingCre = (['nuvemshop', 'mercadolivre'] as const).some((platform) => focusItem.readiness?.[platform]?.score == null);
         return (
           <MountedOverlay onDismiss={() => setChannelFocus(null)} label="Status de integração" kind="drawer">
             {(close) => <div className="p-5">
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <p className="text-[11px] uppercase tracking-wider text-text-muted">Status de integração</p>
-                  <h2 id="channel-focus-title" className="mt-1 text-base font-bold">{channelFocus.item.name || 'Sem nome no ERP'}</h2>
+                  <h2 id="channel-focus-title" className="text-base font-bold">{focusItem.name || 'Sem nome no ERP'}</h2>
                   <p className={`text-xs ${focus?.visual === 'attention' ? 'font-semibold text-amber-800 dark:text-amber-200' : 'text-text-muted'}`}>{channelName} · {focus?.label ?? 'Sem leitura'}</p>
                 </div>
                 <button type="button" className="ui-button" onClick={close}>Fechar</button>
               </div>
-              <p className="mt-4 text-sm font-semibold">{focus?.percent ?? 0}% pronto</p>
-              <div className="mt-2 h-2 overflow-hidden rounded-full bg-bg-base">
-                <div className="h-full bg-emerald-600" style={{ width: `${focus?.percent ?? 0}%` }} />
-              </div>
-              <h3 className="mt-5 text-xs font-semibold uppercase tracking-wider text-text-muted">Lista de prontidão</h3>
-              {(focus?.blockers.length ?? 0) === 0 ? (
-                <p className="mt-2 text-sm text-emerald-700 dark:text-emerald-300">Nada pendente neste canal.</p>
-              ) : (
-                <ul className="mt-2 space-y-2">
-                  {focus?.blockers.map((blocker) => (
-                    <li key={blocker.code} className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-200">
-                      <p>{blocker.title}</p>
-                      {blocker.where === 'erp' ? (
-                        <a href={buildBlingProductUrl(channelFocus.item.erpId)} target="_blank" rel="noreferrer" className="mt-1 inline-block font-semibold underline">
-                          Corrigir no ERP
-                        </a>
-                      ) : (
-                        <Link href={blocker.fixHref} className="mt-1 inline-block font-semibold underline">Resolver no HUB</Link>
-                      )}
-                    </li>
-                  ))}
-                </ul>
+              <section className="mt-5 border-t border-border-color pt-4" aria-label="Completude HUB">
+                <h3 className="text-sm font-semibold">Completude HUB: {focusItem.checklist.percent}%</h3>
+                <p className="mt-1 text-xs leading-relaxed text-text-muted">Checklist obrigatório do HUB. Não representa a nota de qualidade do canal.</p>
+              </section>
+              <p className="mt-4 text-xs leading-relaxed text-text-muted">O CRE calcula a prontidão do canal (SEO, atributos, imagens). Ele é independente da Completude HUB.</p>
+              {(['nuvemshop', 'mercadolivre'] as const).map((platform) => {
+                const cre = focusItem.readiness?.[platform];
+                const score = cre?.score;
+                const evaluated = score !== null && score !== undefined;
+                const name = CHANNEL_LABEL[platform];
+                return (
+                  <section key={platform} className="mt-5 border-t border-border-color pt-4" aria-label={`Prontidão CRE ${name}`}>
+                    <h3 className="text-sm font-semibold">Prontidão CRE {name}{evaluated ? `: ${score}%` : ''}</h3>
+                    {!evaluated ? (
+                      <p className="mt-2 text-sm text-text-muted">Aguardando avaliação CRE</p>
+                    ) : (
+                      <>
+                        <div className="mt-2 h-2 overflow-hidden rounded-full bg-bg-base" role="progressbar" aria-label={`Prontidão CRE ${name}`} aria-valuenow={score} aria-valuemin={0} aria-valuemax={100}>
+                          <div className={`h-full ${score < 80 ? 'bg-amber-600' : 'bg-emerald-600'}`} style={{ width: `${score}%` }} />
+                        </div>
+                        {cre?.calculatedAt && <p className="mt-2 text-xs text-text-muted">Avaliação de {new Date(cre.calculatedAt).toLocaleString('pt-BR')}. Menor nota entre as variantes ativas.</p>}
+                        {cre?.canCreate === false && <p className="mt-3 text-xs font-semibold text-rose-800 dark:text-rose-200">Criação bloqueada no CRE</p>}
+                        {(cre?.blockers.length ?? 0) > 0 && (
+                          <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-rose-800 dark:text-rose-200">
+                            {cre?.blockers.map((blocker) => <li key={blocker.code}>{blocker.title}</li>)}
+                          </ul>
+                        )}
+                        {(cre?.improvements.length ?? 0) > 0 ? (
+                          <div className="mt-3">
+                            <h4 className="text-xs font-semibold">Melhorias recomendadas pelo CRE</h4>
+                            <ul className="mt-2 list-disc space-y-2 pl-4 text-xs leading-relaxed text-text-primary">
+                              {cre?.improvements.map((improvement) => <li key={`${improvement.code}:${improvement.description}`}>{improvement.description.replaceAll('keywords (tags)', 'tags').replaceAll('meta_description', 'meta description').replaceAll('seo_slug', 'slug')}</li>)}
+                            </ul>
+                            <Link href={`/catalogo/${encodeURIComponent(focusItem.erpId)}?aba=geral`} className="mt-2 inline-block text-xs font-semibold underline">Ver cadastro do produto</Link>
+                          </div>
+                        ) : score < 100 && (
+                          <p className="mt-3 text-xs leading-relaxed text-text-muted">Sem recomendações detalhadas gravadas. Recalcule o CRE para atualizar o diagnóstico.</p>
+                        )}
+                      </>
+                    )}
+                  </section>
+                );
+              })}
+              {(hasRole('operator') || isAdmin) && (
+                <button type="button" className="ui-button mt-4" disabled={recalculating !== null} onClick={() => void recalculateReadiness(focusItem)}>
+                  {recalculating === focusItem.id ? 'Calculando CRE...' : missingCre ? 'Calcular Agora' : 'Recalcular CRE'}
+                </button>
+              )}
+              {readinessError?.id === focusItem.id && <p role="alert" className="mt-2 text-xs text-rose-800 dark:text-rose-200">{readinessError.message}</p>}
+              <p className="mt-2 text-xs text-text-muted">O recálculo usa somente dados locais; não consulta o ERP e não publica.</p>
+              {(focus?.blockers.length ?? 0) > 0 && (
+                <section className="mt-5 border-t border-border-color pt-4">
+                  <h3 className="text-xs font-semibold">Pendências obrigatórias em {channelName}</h3>
+                  <ul className="mt-2 space-y-2">
+                    {focus?.blockers.map((blocker) => (
+                      <li key={blocker.code} className="text-xs text-rose-800 dark:text-rose-200">
+                        <p>{blocker.title}</p>
+                        {blocker.where === 'erp' ? (
+                          <a href={buildBlingProductUrl(focusItem.erpId)} target="_blank" rel="noreferrer" className="mt-1 inline-block font-semibold underline">Corrigir no ERP</a>
+                        ) : (
+                          <Link href={blocker.fixHref} className="mt-1 inline-block font-semibold underline">Resolver no HUB</Link>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
               )}
               {focus?.ready && (
                 <button
                   type="button"
-                  className="mt-5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white"
+                  className="mt-5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
                   onClick={() => void addToSendList([channelFocus.item.id])}
                 >
                   Enviar para {channelName}

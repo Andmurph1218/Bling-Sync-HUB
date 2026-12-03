@@ -1,4 +1,5 @@
 import React from 'react';
+import { AlertTriangle } from 'lucide-react';
 import { BrandLogo } from './brand-logo';
 
 export type IntegrationBadgeKind = 'blocked' | 'ready' | 'synced' | 'unlinked' | 'attention';
@@ -60,7 +61,10 @@ export function IntegrationStatusBadge({
       onClick={onClick}
       className={`inline-flex max-w-full items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold leading-none ${copy.className}`}
     >
-      <BrandLogo id={platform} name={platform} size={16} />
+      <span className="relative inline-flex shrink-0">
+        <BrandLogo id={platform} name={platform} size={16} />
+        {kind === 'attention' && <AlertTriangle aria-hidden="true" className="absolute -bottom-1 -right-1 h-3 w-3 rounded-sm bg-amber-50 text-amber-800 dark:bg-amber-950 dark:text-amber-200" />}
+      </span>
       <span className="truncate">{copy.label}</span>
     </button>
   );
