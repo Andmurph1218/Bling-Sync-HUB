@@ -7,6 +7,7 @@ import { setRedis } from '../lib/redis.js';
 import { readBlingEnrichment } from '../connectors/bling/bling-erp.js';
 import { ErpConnector } from '../connectors/strategy/types.js';
 import { processEnrichmentBatch } from '../queues/enrichment-worker.js';
+import * as enrichmentWorker from '../connectors/bling/local-snapshot-backfill.js';
 
 describe('enriquecimento do catálogo', () => {
   let poolInstance: DbPoolLike;
@@ -41,6 +42,43 @@ describe('enriquecimento do catálogo', () => {
   afterAll(async () => {
     if (poolInstance) await poolInstance.end();
     setPool(null);
+  });
+
+  it.each([
+    [{ variacoes: [{ tributacao: { ncm: '9405.10.99' } }, { tributacao: { ncm: 94051099 } }] }, '94051099'],
+    [{ variacoes: [{ tributacao: { ncm: '94051099' } }, { tributacao: { ncm: '' } }] }, null],
+    [{ variacoes: [{ tributacao: { ncm: '94051099' } }, { tributacao: { ncm: '85365090' } }] }, null],
+    [{ variacoes: [{ tributacao: { ncm: '00000000' } }] }, null],
+    [{ tributacao: { ncm: '123456789' } }, null],
+  ])('planeja NCM local somente com dado completo e consistente: %j', (snapshot, expected) => {
+    expect(enrichmentWorker).toHaveProperty('planLocalSnapshotRecovery');
+    const plan = Reflect.get(enrichmentWorker, 'planLocalSnapshotRecovery')(snapshot);
+    expect(plan.ncm).toBe(expected);
+  });
+
+  it('recupera NCM pendente e URL original mais recente sem promover capa ou duplicar sugestões', async () => {
+    expect(enrichmentWorker).toHaveProperty('backfillLocalSnapshot');
+    const source = 'https://orgbling.s3.amazonaws.com/local-recovery.jpg';
+    const previous = `${source}?Expires=4102444800&Signature=old-fixture`;
+    const fresh = `${source}?Expires=4200000000&Signature=new-fixture`;
+    const snapshot = { variacoes: [{ tributacao: { ncm: '9405.10.99' } }], midia: { imagens: { internas: [{ link: fresh }] } } };
+    const id = (await query<{ id: string }>(`INSERT INTO master_products (erp_id, erp_sku, last_bling_snapshot)
+      VALUES ('local-recovery', 'LOCAL-RECOVERY', $1) RETURNING id`, [JSON.stringify(snapshot)])).rows[0].id;
+    await query(`INSERT INTO product_images (master_product_id, source_url, url_normalized, source_platform, width, height, quality_score, rights_status, is_cover_eligible)
+      VALUES ($1, $2, $3, 'bling', 375, 500, 70, 'owned', false)`, [id, previous, source]);
+    const recover = Reflect.get(enrichmentWorker, 'backfillLocalSnapshot');
+    expect(await recover(id)).toEqual({ ncmUpdated: true, imageUrlsUpdated: 1 });
+    expect(await recover(id)).toEqual({ ncmUpdated: false, imageUrlsUpdated: 0 });
+    expect((await query(`SELECT ncm, ncm_status, ncm_fiscal_risk FROM master_products WHERE id=$1`, [id])).rows[0])
+      .toEqual({ ncm: '94051099', ncm_status: 'pending_approval', ncm_fiscal_risk: true });
+    expect((await query(`SELECT proposed_ncm, status FROM ncm_manual_suggestions WHERE master_product_id=$1`, [id])).rows)
+      .toEqual([{ proposed_ncm: '9405.10.99', status: 'pending_first' }]);
+    expect((await query(`SELECT source_url, width, height, is_cover_eligible, quality_score FROM product_images WHERE master_product_id=$1`, [id])).rows[0])
+      .toEqual({ source_url: fresh, width: 375, height: 500, is_cover_eligible: false, quality_score: 70 });
+    snapshot.midia.imagens.internas[0].link = previous;
+    await query(`UPDATE master_products SET last_bling_snapshot=$2 WHERE id=$1`, [id, JSON.stringify(snapshot)]);
+    expect(await recover(id)).toEqual({ ncmUpdated: false, imageUrlsUpdated: 0 });
+    expect((await query(`SELECT source_url FROM product_images WHERE master_product_id=$1`, [id])).rows[0].source_url).toBe(fresh);
   });
 
   it('lê imagem, NCM e categoria do produto do Bling', () => {

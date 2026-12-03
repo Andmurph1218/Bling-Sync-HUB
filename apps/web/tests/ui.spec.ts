@@ -28,6 +28,7 @@ const home = {
   },
   totalVariants: 40000, completenessPct: 68,
   gaps: { missingSku: 10, missingCover: 3000, missingNcm: 300, missingCategory: 32000 },
+  categoryCoverage: { productsWithErpCategory: 32841, referencedCategories: 170, linkedReferencedCategories: 11, unlinkedReferencedCategories: 159, nuvemshopMappings: 98, mappedProducts: 853 },
   readiness: { averageScore: 68, readyToPublish: 120 },
   activeChannels: [{ id: 'nuvemshop', name: 'Nuvemshop', connected: true, enabled: true, statusLabel: 'Conectado', linkedCount: 80 }],
   linkedNuvemshop: 80, channels: [], livePublishing: false,
@@ -74,6 +75,11 @@ for (const theme of ['light', 'dark'] as const) {
       await expect(page.locator('article').filter({ hasText: 'Total no catálogo' })).toContainText('32.853');
       await expect(page.getByRole('link', { name: /Sem SKU/ }).first()).toHaveAttribute('href', '/catalogo?pendencia=sku');
       await expect(page.getByText('Maior gargalo')).toBeVisible();
+      const categoryHelp = page.getByText(/32\.841 produtos possuem categoria no Bling/);
+      await expect(categoryHelp).toBeVisible();
+      await expect(categoryHelp).toContainText('11 das 170 categorias');
+      await expect(categoryHelp).toContainText('Multiloja do Bling');
+      await expect(categoryHelp).toContainText('159 categorias pendentes');
       await expect(page.locator('html')).toHaveClass(theme === 'dark' ? /dark/ : /light/);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await expect(page.locator('article').filter({ hasText: 'Total no catálogo' }).locator('span[aria-hidden="true"]').last()).toHaveText('32.853');

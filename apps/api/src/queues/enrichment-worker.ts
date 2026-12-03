@@ -64,7 +64,7 @@ async function saveImages(client: PoolClient, productId: string, images: string[
   return saved;
 }
 
-async function saveNcmAndCategory(client: PoolClient, productId: string, ncm: string, category: string): Promise<boolean> {
+export async function saveNcmAndCategory(client: PoolClient, productId: string, ncm: string, category: string): Promise<boolean> {
   const digits = ncm.replace(/\D/g, '');
   const label = category.trim();
   let saved = false;

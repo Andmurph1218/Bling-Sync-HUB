@@ -29,6 +29,7 @@ import {
 } from '../catalog/mapping-studio.js';
 import { buildPublishPreview, recalculateCompleteness, PublishChannel } from '../catalog/publish-preview.js';
 import { calculateProductReadinessCre } from '../engines/cre.js';
+import { loadCategoryCoverage } from '../services/category-resolver.service.js';
 import { ErpProductUnavailableError, findProductForRefresh, ProductNotInErpError, refreshProductFromErp } from '../catalog/product-refresh.js';
 import { enqueueReadyProducts, isLivePublishingEnabled } from '../queues/publish-queue.js';
 import { loadConnectors } from '../connectors/load.js';
@@ -158,7 +159,10 @@ catalogRouter.post('/api/problems/export.csv', requireAuth, async (req: Request,
 
 catalogRouter.get('/api/catalog/home', requireAuth, async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const listed = await listCatalog({ tab: 'todos', sku: '', name: '', brand: '', page: 1, pageSize: 1 });
+    const [listed, categoryCoverage] = await Promise.all([
+      listCatalog({ tab: 'todos', sku: '', name: '', brand: '', page: 1, pageSize: 1 }),
+      loadCategoryCoverage(),
+    ]);
     const startOfDay = new Date();
     startOfDay.setHours(0, 0, 0, 0);
     const [unlinked, sentToday, failedToday, queued, problems, oauth, lastOk, lastError, linkedNs, linkedMl, lastBling, awaitingNcm, awaitingEan, fiscalConflicts, readiness, variantsTotal] = await Promise.all([
@@ -310,6 +314,7 @@ catalogRouter.get('/api/catalog/home', requireAuth, async (_req: Request, res: R
       activeChannels,
       completenessPct: active === 0 ? 0 : Math.round((ready / active) * 100),
       gaps: listed.gaps,
+      categoryCoverage,
       channels: oauth.rows,
       lastSyncOk: lastOk.rows[0]?.last_ok ?? null,
       lastSyncError: lastError.rows[0]?.last_error ?? null,

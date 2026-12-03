@@ -128,6 +128,7 @@ export interface FunnelStage {
   href: string;
   /** Rótulo do que falta nesta etapa (ex.: "sem capa"). */
   missingLabel?: string;
+  description?: string;
   final?: boolean;
 }
 
@@ -170,6 +171,9 @@ export function CoverageFunnel({ total, stages }: { total: number; stages: Funne
               }
               badge={isWorst ? 'Maior gargalo' : undefined}
             />
+            {stage.description && (
+              <p className="mt-1 text-xs leading-relaxed text-text-muted">{stage.description}</p>
+            )}
           </li>
         );
       })}

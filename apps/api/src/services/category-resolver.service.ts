@@ -36,6 +36,38 @@ export async function resolveProductCategories(
   return result;
 }
 
+export interface CategoryCoverage {
+  productsWithErpCategory: number;
+  referencedCategories: number;
+  linkedReferencedCategories: number;
+  unlinkedReferencedCategories: number;
+  nuvemshopMappings: number;
+  mappedProducts: number;
+}
+
+export async function loadCategoryCoverage(): Promise<CategoryCoverage> {
+  const [products, mappings] = await Promise.all([
+    query<{ erp_category_id: string; count: number }>(
+      `SELECT erp_category_id, count(*)::int AS count FROM master_products
+       WHERE erp_provider = $1 AND catalog_status = 'active' AND archived_at IS NULL AND erp_category_id IS NOT NULL
+       GROUP BY erp_category_id`, [activeErpId()]
+    ),
+    query<{ erp_category_id: string }>(
+      `SELECT DISTINCT erp_category_id FROM erp_category_mappings WHERE erp_provider = $1 AND channel = 'nuvemshop'`, [activeErpId()]
+    ),
+  ]);
+  const linked = new Set(mappings.rows.map((row) => row.erp_category_id));
+  const mapped = products.rows.filter((row) => linked.has(row.erp_category_id));
+  return {
+    productsWithErpCategory: products.rows.reduce((total, row) => total + Number(row.count), 0),
+    referencedCategories: products.rows.length,
+    linkedReferencedCategories: mapped.length,
+    unlinkedReferencedCategories: products.rows.length - mapped.length,
+    nuvemshopMappings: linked.size,
+    mappedProducts: mapped.reduce((total, row) => total + Number(row.count), 0),
+  };
+}
+
 export async function resolveProductCategory(productId: string, channel: string, client?: PoolClient): Promise<string | null> {
   return (await resolveProductCategories([productId], [channel], client)).get(productId)?.get(channel) ?? null;
 }

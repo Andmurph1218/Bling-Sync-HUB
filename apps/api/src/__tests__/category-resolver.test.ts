@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DbPoolLike, query, setPool } from '../db/pool.js';
 import { runAllMigrationsUp } from '../db/migrator.js';
 import { mappedCategorySql, resolveProductCategory } from '../services/category-resolver.service.js';
+import * as categoryResolver from '../services/category-resolver.service.js';
 import { auditListingCategory, syncCategoryMappings } from '../services/category-audit.service.js';
 import { ErpConnector } from '../connectors/strategy/types.js';
 import { buildPublishPreview, checklistForChannel } from '../catalog/publish-preview.js';
@@ -128,6 +129,23 @@ describe('categorias soberanas do ERP', () => {
     await query(`UPDATE product_category_mappings SET channel_category_id = 'MLB901' WHERE master_product_id = $1`, [productId]);
     report = await calculateProductReadinessCre(productId);
     expect(report.variants[0]?.blockers).not.toContain('ml_category_not_verified');
+  });
+
+  it('distingue produtos, categorias usadas e vínculos Nuvemshop sem contar canais, provedores ou produtos inativos', async () => {
+    expect(categoryResolver).toHaveProperty('loadCategoryCoverage');
+    await query(`INSERT INTO master_products (erp_id, erp_sku, erp_category_id, archived_at) VALUES ('coverage-archived', 'COVERAGE-ARCHIVED', 'archived-category', now())`);
+    await query(`INSERT INTO master_products (erp_id, erp_sku, erp_category_id, catalog_status) VALUES ('coverage-inactive', 'COVERAGE-INACTIVE', 'inactive-category', 'inactive')`);
+    await query(`INSERT INTO master_products (erp_provider, erp_id, erp_sku, erp_category_id) VALUES ('outro', 'coverage-other', 'COVERAGE-OTHER', 'other-category')`);
+    await query(`INSERT INTO erp_category_mappings (erp_provider, erp_category_id, channel, channel_category_id) VALUES ('bling', 'unused-category', 'nuvemshop', '456789')`);
+    const load = Reflect.get(categoryResolver, 'loadCategoryCoverage');
+    expect(await load()).toEqual({
+      productsWithErpCategory: 3,
+      referencedCategories: 2,
+      linkedReferencedCategories: 1,
+      unlinkedReferencedCategories: 1,
+      nuvemshopMappings: 2,
+      mappedProducts: 2,
+    });
   });
 
   it('revoga vínculos removidos somente depois de uma leitura completa bem-sucedida', async () => {

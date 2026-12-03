@@ -80,6 +80,14 @@ interface CatalogHome {
     linkedCount: number;
   }>;
   gaps: { missingSku: number; missingCategory: number; missingCover: number; missingNcm?: number };
+  categoryCoverage?: {
+    productsWithErpCategory: number;
+    referencedCategories: number;
+    linkedReferencedCategories: number;
+    unlinkedReferencedCategories: number;
+    nuvemshopMappings: number;
+    mappedProducts: number;
+  };
   lastSyncOk: string | null;
   lastSyncError: string | null;
   lastBlingSync?: string | null;
@@ -287,7 +295,13 @@ export default function HomePage() {
     { key: 'sku', label: 'Com SKU válido', value: withSku, href: '/catalogo?pendencia=sku', missingLabel: 'sem SKU' },
     { key: 'cover', label: 'Com imagem de capa', value: withCover, href: '/catalogo?pendencia=cover', missingLabel: 'sem capa' },
     { key: 'ncm', label: 'Com NCM válido', value: withNcm, href: '/catalogo?pendencia=ncm', missingLabel: 'sem NCM válido' },
-    { key: 'category', label: 'Com categoria mapeada', value: withCategory, href: '/catalogo?pendencia=hub_category', missingLabel: 'sem categoria' },
+    {
+      key: 'category', label: 'Com categoria mapeada', value: withCategory,
+      href: '/catalogo?pendencia=hub_category', missingLabel: 'sem categoria',
+      description: catalogHome?.categoryCoverage
+        ? `${formatCount(catalogHome.categoryCoverage.productsWithErpCategory)} produtos possuem categoria no Bling, mas apenas ${formatCount(catalogHome.categoryCoverage.linkedReferencedCategories)} das ${formatCount(catalogHome.categoryCoverage.referencedCategories)} categorias usadas pelo catálogo estão vinculadas à Nuvemshop no painel Multiloja do Bling. Confira os vínculos das ${formatCount(catalogHome.categoryCoverage.unlinkedReferencedCategories)} categorias pendentes nesse painel.`
+        : undefined,
+    },
     { key: 'ready', label: 'Prontos para publicar', value: readyCatalog, href: '/catalogo?status=ready', final: true },
   ];
 
