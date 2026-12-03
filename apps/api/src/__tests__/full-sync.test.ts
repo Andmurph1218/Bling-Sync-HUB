@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { newDb, DataType } from 'pg-mem';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { logger } from '../lib/logger.js';
 import { runFullCatalogSync, stockForBatch } from '../catalog/full-sync.js';
 import { BlingProductPayload } from '../connectors/bling/fixtures.js';
 import { ErpConnector } from '../connectors/strategy/types.js';
@@ -27,6 +28,24 @@ describe('sync completo do ERP', () => {
     const { ErpDailyQuotaPausedError } = await import('../connectors/rate-limit-port.js');
     const erp = { listCatalogPage: async () => { throw new ErpDailyQuotaPausedError(96_000, 'paused'); } } as unknown as ErpConnector;
     await expect(runFullCatalogSync(erp)).rejects.toBeInstanceOf(ErpDailyQuotaPausedError);
+  });
+
+  it('registra info antes de cada lote de estoque com a quantidade deduplicada e ignora lote vazio', async () => {
+    const events: string[] = [];
+    const info = vi.spyOn(logger, 'info').mockImplementation((message) => { events.push(message); });
+    try {
+      const erp = { pullStockBalances: async (ids: string[]) => {
+        events.push(`pull:${ids.length}`);
+        return [];
+      } } as unknown as ErpConnector;
+      const products = Array.from({ length: 51 }, (_, index) => product(index + 1, 'P'));
+      products.push(product(1, 'P'));
+      await stockForBatch(erp, products);
+      await stockForBatch(erp, []);
+      expect(events).toEqual(['estoque lote: 50 IDs enviados', 'pull:50', 'estoque lote: 1 IDs enviados', 'pull:1']);
+    } finally {
+      info.mockRestore();
+    }
   });
 
   it('consulta 50 saldos únicos em uma chamada mesmo quando IDs se repetem', async () => {

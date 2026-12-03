@@ -1,6 +1,7 @@
 import { InboundProduct, InboundStockBalance, InboundVariant } from '../connectors/strategy/inbound.js';
 import { ErpConnector } from '../connectors/strategy/types.js';
 import { query } from '../db/pool.js';
+import { logger } from '../lib/logger.js';
 import { ErpDailyQuotaPausedError } from '../connectors/rate-limit-port.js';
 import { isAllowedImageHost, EnqueueImageCandidate } from '../engines/iqre.js';
 import { checklistForChannels } from './publish-preview.js';
@@ -206,6 +207,7 @@ export async function stockForBatch(
   const uniqueIds = [...new Set(ids)];
   for (let offset = 0; offset < uniqueIds.length; offset += STOCK_CHUNK) {
     const chunk = uniqueIds.slice(offset, offset + STOCK_CHUNK);
+    logger.info(`estoque lote: ${chunk.length} IDs enviados`);
     const rows = await erp.pullStockBalances(chunk);
     for (const row of rows) {
       balances.set(row.externalId, row.raw as InboundStockBalance);
