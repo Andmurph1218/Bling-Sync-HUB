@@ -87,8 +87,12 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
     else if (path === '/api/admin/ai/dedup-scan') data = { accepted: true, queued: 1 };
     else if (path === '/api/admin/ai/fragile-scan') data = { accepted: true, queued: 1 };
     else if (path === '/api/admin/ai/saneamento/archive') data = { archived: 1, erpCalls: 0 };
+    else if (path === '/api/admin/ai/saneamento/archive-disposable') data = { archived: 1, erpCalls: 0 };
     else if (path === '/api/duplicates/a1/resolve') data = { id: 'a1', status: 'resolved', action: 'archive' };
     else if (path === '/api/duplicates/a2/resolve') data = { id: 'a2', status: 'resolved', action: 'dismiss' };
+    else if (path === '/api/duplicates/dismiss-batch') data = { dismissed: 2 };
+    else if (path === '/api/duplicates/dismiss-different') data = { resolved: 2 };
+    else if (path === '/api/duplicates/merge-batch') data = { merged: 1, skipped: 1 };
     else if (path === '/api/dead-letters') data = {
       items: [
         { id: 'd1', queue: 'ai-enrichment-queue', label: 'Enriquecimento IA', error: 'This model models/gemini-2.5-flash is no longer available (404)', attempts: 3 },
@@ -542,4 +546,91 @@ test('problemas: cartas mortas agrupadas por fila+erro, limpar e reprocessar a f
   await page.getByRole('button', { name: 'Limpar Erros Desta Fila' }).click();
   await dismiss;
   await expect(page.getByRole('status').filter({ hasText: 'erro(s) limpos' })).toBeVisible();
+});
+
+test('problemas: seleção em massa e barra flutuante agem sobre duplicidades e frágeis', async ({ page }) => {
+  await fixtures(page, 'light');
+  page.on('dialog', (dialog) => void dialog.accept());
+  await page.goto(`${base}/problemas?filtro=saneamento`);
+
+  await expect(page.getByRole('heading', { name: /Duplicidades/ })).toBeVisible();
+
+  // Selecionar todos os pares → barra flutuante com as duas ações em massa.
+  await page.getByRole('checkbox', { name: 'Selecionar todas as duplicidades' }).check();
+  const bar = page.getByRole('region', { name: 'Ações em massa' });
+  await expect(bar).toBeVisible();
+  await expect(bar.getByText('2 itens selecionados')).toBeVisible();
+  await expect(bar.getByRole('button', { name: /Confirmar que são Diferentes \(2\)/ })).toBeVisible();
+  await expect(bar.getByRole('button', { name: /Mesclar e Arquivar \(2\)/ })).toBeVisible();
+
+  // Dismiss em lote envia os ids dos dois pares numa única requisição.
+  const dismiss = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === '/api/duplicates/dismiss-batch' && req.method() === 'POST'
+    && (req.postDataJSON()?.ids?.length ?? 0) === 2);
+  await bar.getByRole('button', { name: /Confirmar que são Diferentes \(2\)/ }).click();
+  await dismiss;
+  await expect(page.getByRole('status').filter({ hasText: 'produtos diferentes' })).toBeVisible();
+
+  // Merge em lote respeita a trava da IA (só pares 'same_product' vão no payload).
+  await page.getByRole('checkbox', { name: 'Selecionar todas as duplicidades' }).check();
+  const merge = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === '/api/duplicates/merge-batch' && req.method() === 'POST'
+    && (req.postDataJSON()?.pairs?.length ?? 0) === 1);
+  await bar.getByRole('button', { name: /Mesclar e Arquivar \(2\)/ }).click();
+  await merge;
+
+  // Selecionar todos os frágeis → ação em massa de arquivar.
+  await page.getByRole('checkbox', { name: 'Selecionar todos os cadastros frágeis' }).check();
+  await expect(bar.getByRole('button', { name: /Arquivar Selecionados \(1\)/ })).toBeVisible();
+
+  // Limpar Seleção esvazia a barra.
+  await bar.getByRole('button', { name: 'Limpar Seleção' }).click();
+  await expect(bar).not.toBeVisible();
+});
+
+test('problemas: botões de topo limpam diferentes e arquivam descartáveis em 1 requisição', async ({ page }) => {
+  await fixtures(page, 'light');
+  page.on('dialog', (dialog) => void dialog.accept());
+  await page.goto(`${base}/problemas?filtro=saneamento`);
+
+  const clearDiff = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === '/api/duplicates/dismiss-different' && req.method() === 'POST');
+  await page.getByRole('button', { name: /Limpar Todos os "Diferentes" da IA/ }).click();
+  await clearDiff;
+  await expect(page.getByRole('status').filter({ hasText: 'diferentes resolvidos' })).toBeVisible();
+
+  const archiveAll = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === '/api/admin/ai/saneamento/archive-disposable' && req.method() === 'POST'
+    && req.postDataJSON()?.inactivateInErp === false);
+  await page.getByRole('button', { name: /Arquivar Todos os "Descartáveis" \(1\)/ }).click();
+  await archiveAll;
+  await expect(page.getByRole('status').filter({ hasText: 'descartáveis arquivados' })).toBeVisible();
+});
+
+test('menu lateral agrupa Análise de Problemas e Ferramentas IA com links por filtro', async ({ page }) => {
+  await fixtures(page, 'light');
+  await page.goto(`${base}/problemas`);
+
+  const nav = page.getByRole('navigation', { name: 'Navegação principal' });
+  await expect(nav.getByText('Análise de Problemas', { exact: true })).toBeVisible();
+  await expect(nav.getByText('Ferramentas IA', { exact: true })).toBeVisible();
+  await expect(nav.getByText('Operação', { exact: true })).toBeVisible();
+
+  for (const [label, href] of [
+    ['Todos', '/problemas'],
+    ['Problemas de Estoque', '/problemas?filtro=estoque'],
+    ['Problemas de Preço', '/problemas?filtro=preco'],
+    ['Problemas de Anúncio', '/problemas?filtro=anuncio'],
+    ['Problemas de Cadastro', '/problemas?filtro=cadastro'],
+    ['Duplicidades', '/problemas?filtro=duplicidades'],
+    ['Divergências', '/problemas?filtro=divergencias'],
+    ['Aprovação IA', '/problemas?filtro=aprovacao-ia'],
+    ['Saneamento do Catálogo', '/problemas?filtro=saneamento'],
+  ] as const) {
+    await expect(nav.getByRole('link', { name: label })).toHaveAttribute('href', href);
+  }
+
+  // Link da sidebar abre a aba correspondente na página de problemas.
+  await nav.getByRole('link', { name: 'Saneamento do Catálogo' }).click();
+  await expect(page.getByRole('heading', { name: /Cadastros frágeis/ })).toBeVisible();
 });

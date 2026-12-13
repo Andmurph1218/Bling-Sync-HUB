@@ -1,8 +1,8 @@
 'use client';
 
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, Suspense, useContext, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
   LayoutDashboard,
   Boxes,
@@ -17,13 +17,21 @@ import {
   FileCheck2,
   ChevronLeft,
   ChevronRight,
-  AlertTriangle,
   LogOut,
   Loader2,
   Plus,
   Search,
   Settings,
   Warehouse,
+  ListChecks,
+  Package,
+  CircleDollarSign,
+  Megaphone,
+  FileText,
+  Copy,
+  Split,
+  Sparkles,
+  ScanSearch,
 } from 'lucide-react';
 import { apiFetch } from '../utils/api-client';
 import { ThemeToggle } from './theme-toggle';
@@ -126,11 +134,13 @@ interface NavItem {
   permission?: string;
   anyPermission?: string[];
   isSubItem?: boolean;
-  group: 'operacao' | 'integracoes' | 'qualidade' | 'sistema';
+  group: 'operacao' | 'problemas' | 'ia' | 'integracoes' | 'qualidade' | 'sistema';
 }
 
 const NAV_GROUPS: Array<{ id: NavItem['group']; label: string }> = [
   { id: 'operacao', label: 'Operação' },
+  { id: 'problemas', label: 'Análise de Problemas' },
+  { id: 'ia', label: 'Ferramentas IA' },
   { id: 'integracoes', label: 'Integrações' },
   { id: 'qualidade', label: 'Qualidade de Dados' },
   { id: 'sistema', label: 'Sistema' },
@@ -140,7 +150,15 @@ const NAV_ITEMS: NavItem[] = [
   { group: 'operacao', href: '/', label: 'Início', shortLabel: 'Início', icon: LayoutDashboard, allowedRoles: ['admin', 'fiscal_approver', 'operator', 'viewer'] },
   { group: 'operacao', href: '/catalogo', label: 'Catálogo', shortLabel: 'Catálogo', icon: Boxes, allowedRoles: ['admin', 'fiscal_approver', 'operator', 'viewer'] },
   { group: 'operacao', href: '/completude', label: 'Completude', shortLabel: 'Completude', icon: ClipboardList, allowedRoles: ['admin', 'fiscal_approver', 'operator'] },
-  { group: 'operacao', href: '/problemas', label: 'Problemas', shortLabel: 'Problemas', icon: AlertTriangle, allowedRoles: ['admin', 'fiscal_approver', 'operator'] },
+  { group: 'problemas', href: '/problemas', label: 'Todos', shortLabel: 'Todos', icon: ListChecks, allowedRoles: ['admin', 'fiscal_approver', 'operator'] },
+  { group: 'problemas', href: '/problemas?filtro=estoque', label: 'Problemas de Estoque', shortLabel: 'Estoque', icon: Package, allowedRoles: ['admin', 'fiscal_approver', 'operator'], isSubItem: true },
+  { group: 'problemas', href: '/problemas?filtro=preco', label: 'Problemas de Preço', shortLabel: 'Preço', icon: CircleDollarSign, allowedRoles: ['admin', 'fiscal_approver', 'operator'], isSubItem: true },
+  { group: 'problemas', href: '/problemas?filtro=anuncio', label: 'Problemas de Anúncio', shortLabel: 'Anúncio', icon: Megaphone, allowedRoles: ['admin', 'fiscal_approver', 'operator'], isSubItem: true },
+  { group: 'problemas', href: '/problemas?filtro=cadastro', label: 'Problemas de Cadastro', shortLabel: 'Cadastro', icon: FileText, allowedRoles: ['admin', 'fiscal_approver', 'operator'], isSubItem: true },
+  { group: 'problemas', href: '/problemas?filtro=duplicidades', label: 'Duplicidades', shortLabel: 'Duplicid.', icon: Copy, allowedRoles: ['admin', 'fiscal_approver', 'operator'], isSubItem: true },
+  { group: 'problemas', href: '/problemas?filtro=divergencias', label: 'Divergências', shortLabel: 'Diverg.', icon: Split, allowedRoles: ['admin', 'fiscal_approver', 'operator'], isSubItem: true },
+  { group: 'ia', href: '/problemas?filtro=aprovacao-ia', label: 'Aprovação IA', shortLabel: 'Aprov. IA', icon: Sparkles, allowedRoles: ['admin', 'fiscal_approver', 'operator'] },
+  { group: 'ia', href: '/problemas?filtro=saneamento', label: 'Saneamento do Catálogo', shortLabel: 'Saneamento', icon: ScanSearch, allowedRoles: ['admin', 'fiscal_approver', 'operator'] },
   { group: 'integracoes', href: '/canais', label: 'Canais', shortLabel: 'Canais', icon: Sliders, allowedRoles: ['admin', 'operator'] },
   { group: 'integracoes', href: '/canais/depositos', label: 'Depósitos', shortLabel: 'Depósitos', icon: Warehouse, allowedRoles: ['admin', 'operator'], isSubItem: true },
   { group: 'integracoes', href: '/vinculos', label: 'Vínculos', shortLabel: 'Vínculos', icon: GitCompare, allowedRoles: ['admin', 'operator'] },
@@ -165,6 +183,72 @@ interface OauthRow {
   expires_at: string;
   expiresAt?: string;
   has_refresh?: boolean | string;
+}
+
+/** Itens de navegação com estado ativo ciente do ?filtro= da página de problemas. */
+function NavItems({ items, collapsed }: { items: NavItem[]; collapsed: boolean }) {
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const filtro = searchParams.get('filtro') ?? 'todos';
+  return (
+    <>
+      {NAV_GROUPS.map((group) => {
+        const groupItems = items.filter((item) => item.group === group.id);
+        if (groupItems.length === 0) return null;
+        return (
+          <div key={group.id}>
+            {!collapsed && (
+              <p className="px-2.5 pb-1.5 text-[10px] font-semibold uppercase tracking-widest text-text-muted/80">
+                {group.label}
+              </p>
+            )}
+            <div className="space-y-1">
+              {groupItems.map((item) => {
+                const Icon = item.icon;
+                const itemPath = item.href.split('?')[0];
+                const itemFiltro = item.href.includes('filtro=') ? item.href.split('filtro=')[1] : null;
+                const exactCurrent =
+                  itemPath === '/problemas'
+                    ? pathname === '/problemas' && filtro === (itemFiltro ?? 'todos')
+                    : pathname === itemPath;
+                const isActive =
+                  item.href === '/'
+                    ? pathname === '/'
+                    : exactCurrent ||
+                      (itemPath !== '/fiscal' && itemPath !== '/configuracoes' && itemPath !== '/problemas' && pathname.startsWith(itemPath));
+                const parentActive = (itemPath === '/fiscal' || itemPath === '/configuracoes') && pathname.startsWith(itemPath);
+                const current = isActive || parentActive;
+                return (
+                  <Link
+                    key={`${item.href}-${item.label}`}
+                    href={item.href}
+                    title={collapsed ? item.label : undefined}
+                    aria-current={current && exactCurrent ? 'page' : undefined}
+                    className={`flex items-center gap-2.5 rounded-xl border px-3 py-2 text-xs font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:focus-visible:ring-[#d97324] ${
+                      item.isSubItem && !collapsed ? 'ml-4 py-1.5' : ''
+                    } ${
+                      exactCurrent
+                        ? 'craft-nav-active border-border-color/60 bg-bg-base font-semibold text-text-primary dark:text-[#f4a85d]'
+                        : 'border-transparent text-text-muted hover:bg-bg-base/70 hover:text-text-primary dark:text-[#cbbba7] dark:hover:bg-white/[0.04] dark:hover:text-[#f7f3ed]'
+                    }`}
+                  >
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${
+                        exactCurrent
+                          ? 'text-emerald-700 dark:text-[#f29a4b]'
+                          : 'text-text-muted dark:text-[#c98443]'
+                      }`}
+                    />
+                    {!collapsed && <span className="truncate">{item.label}</span>}
+                  </Link>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
 }
 
 const CHANNEL_META: Array<{ provider: string; name: string; detail: string }> = [
@@ -348,52 +432,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           )}
 
           <nav aria-label="Navegação principal" className="flex-1 space-y-4 overflow-y-auto px-3 py-2">
-            {NAV_GROUPS.map((group) => {
-              const items = visibleNavItems.filter((item) => item.group === group.id);
-              if (items.length === 0) return null;
-              return (
-                <div key={group.id}>
-                  {!collapsed && (
-                    <p className="px-2.5 pb-1.5 text-[10px] font-semibold uppercase tracking-widest text-text-muted/80">
-                      {group.label}
-                    </p>
-                  )}
-                  <div className="space-y-1">
-                    {items.map((item) => {
-                      const Icon = item.icon;
-                      const isActive = item.href === '/' ? pathname === '/' : pathname === item.href || (item.href !== '/fiscal' && item.href !== '/configuracoes' && pathname.startsWith(item.href));
-                      const parentActive = (item.href === '/fiscal' || item.href === '/configuracoes') && pathname.startsWith(item.href);
-                      const current = isActive || parentActive;
-                      const exactCurrent = pathname === item.href;
-                      return (
-                        <Link
-                          key={`${item.href}-${item.label}`}
-                          href={item.href}
-                          title={collapsed ? item.label : undefined}
-                          aria-current={current && exactCurrent ? 'page' : undefined}
-                          className={`flex items-center gap-2.5 rounded-xl border px-3 py-2 text-xs font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:focus-visible:ring-[#d97324] ${
-                            item.isSubItem && !collapsed ? 'ml-4 py-1.5' : ''
-                          } ${
-                            exactCurrent
-                              ? 'craft-nav-active border-border-color/60 bg-bg-base font-semibold text-text-primary dark:text-[#f4a85d]'
-                              : 'border-transparent text-text-muted hover:bg-bg-base/70 hover:text-text-primary dark:text-[#cbbba7] dark:hover:bg-white/[0.04] dark:hover:text-[#f7f3ed]'
-                          }`}
-                        >
-                          <Icon
-                            className={`h-4 w-4 shrink-0 ${
-                              exactCurrent
-                                ? 'text-emerald-700 dark:text-[#f29a4b]'
-                                : 'text-text-muted dark:text-[#c98443]'
-                            }`}
-                          />
-                          {!collapsed && <span className="truncate">{item.label}</span>}
-                        </Link>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
+            <Suspense fallback={null}>
+              <NavItems items={visibleNavItems} collapsed={collapsed} />
+            </Suspense>
           </nav>
 
           {!collapsed && (

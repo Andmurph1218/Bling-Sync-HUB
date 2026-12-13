@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { AlertTriangle, Archive, Download, RefreshCw, RotateCw, Sparkles } from 'lucide-react';
 import { API_BASE_URL, apiFetch } from '../../utils/api-client';
 import { BrandLogo } from '../../components/brand-logo';
@@ -124,6 +125,18 @@ const FILTERS: Array<{ type: Filter; label: string }> = [
 
 const SYSTEMIC_THRESHOLD = 100;
 
+/** Sincroniza ?filtro= da URL (links da sidebar) com a aba ativa. */
+function FiltroParamSync({ onFiltro }: { onFiltro: (filter: Filter) => void }) {
+  const params = useSearchParams();
+  useEffect(() => {
+    const value = params.get('filtro');
+    if (value && FILTERS.some((item) => item.type === value)) {
+      onFiltro(value as Filter);
+    }
+  }, [params, onFiltro]);
+  return null;
+}
+
 function systemicMessage(group: ProblemGroup): string {
   if (group.key === ERP_SYNC_GROUP) {
     return "Falha Sistêmica Detectada: O job de leitura de estoque parece estar parado. Verifique a conexão com o Bling ou clique em 'Reprocessar Todos'.";
@@ -198,12 +211,17 @@ export default function ProblemasPage() {
     const sku = params.get('q');
     const file = params.get('importacao');
     if (sku || file) setImportFilter({ sku: sku ?? '', file: file ?? '' });
-    if (params.get('filtro') === 'duplicidades') setFilter('duplicidades');
-    if (params.get('filtro') === 'divergencias') setFilter('divergencias');
-    if (params.get('filtro') === 'aprovacao-ia') setFilter('aprovacao-ia');
-    if (params.get('filtro') === 'saneamento') setFilter('saneamento');
     void load();
   }, [load]);
+
+  /** Troca de aba também espelha ?filtro= na URL (deep link da sidebar). */
+  const selectFilter = useCallback((next: Filter) => {
+    setFilter(next);
+    const params = new URLSearchParams(window.location.search);
+    if (next === 'todos') params.delete('filtro');
+    else params.set('filtro', next);
+    window.history.replaceState(null, '', `${window.location.pathname}${params.size > 0 ? `?${params.toString()}` : ''}`);
+  }, []);
 
   useEffect(() => {
     if (!batch || batch.status === 'done' || batch.status === 'failed') return;
@@ -372,7 +390,7 @@ export default function ProblemasPage() {
     try {
       const result = await apiFetch<{ accepted: true; queued: number }>('/api/admin/ai/enrich-test-batch', { method: 'POST' });
       setNotice(`${result.queued.toLocaleString('pt-BR')} produtos enviados para a IA.`);
-      setFilter('aprovacao-ia');
+      selectFilter('aprovacao-ia');
     } catch {
       setNotice('Não foi possível enviar o lote para a IA.');
     } finally {
@@ -384,6 +402,9 @@ export default function ProblemasPage() {
 
   return (
     <main className="mx-auto max-w-7xl px-6 py-8 pb-28">
+      <Suspense fallback={null}>
+        <FiltroParamSync onFiltro={setFilter} />
+      </Suspense>
       <header className="flex flex-col justify-between gap-4 border-b border-border-color pb-6 lg:flex-row lg:items-center">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-text-primary">Exceções e Logs de Erro</h1>
@@ -517,7 +538,7 @@ export default function ProblemasPage() {
                 <li key={item.type}>
                   <button
                     type="button"
-                    onClick={() => setFilter(item.type)}
+                    onClick={() => selectFilter(item.type)}
                     aria-pressed={active}
                     className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm ${
                       active ? 'bg-bg-base font-semibold text-text-primary' : 'text-text-muted hover:bg-bg-base hover:text-text-primary'

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Archive, Copy, ScanSearch, Sparkles, Trash2 } from 'lucide-react';
+import { Archive, Copy, Loader2, ScanSearch, Sparkles, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../../utils/api-client';
 
 interface DuplicatePair {
@@ -66,9 +66,11 @@ export function SaneamentoPanel({
   const [scanBusy, setScanBusy] = useState<'dedup' | 'fragile' | null>(null);
   const [masters, setMasters] = useState<Map<string, string>>(new Map());
   const [selectedFragile, setSelectedFragile] = useState<Set<string>>(new Set());
+  const [selectedPairs, setSelectedPairs] = useState<Set<string>>(new Set());
   const [inactivateErp, setInactivateErp] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState<'dismiss' | 'merge' | 'different' | 'disposable' | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -173,6 +175,120 @@ export function SaneamentoPanel({
     });
   };
 
+  const togglePair = (alertId: string) => {
+    setSelectedPairs((prev) => {
+      const next = new Set(prev);
+      if (next.has(alertId)) next.delete(alertId);
+      else next.add(alertId);
+      return next;
+    });
+  };
+
+  const toggleAllPairs = () => {
+    const every = data.duplicates.length > 0 && data.duplicates.every((pair) => selectedPairs.has(pair.alert_id));
+    setSelectedPairs(every ? new Set() : new Set(data.duplicates.map((pair) => pair.alert_id)));
+  };
+
+  const toggleAllFragile = () => {
+    const every = data.fragile.length > 0 && data.fragile.every((item) => selectedFragile.has(item.product_id));
+    setSelectedFragile(every ? new Set() : new Set(data.fragile.map((item) => item.product_id)));
+  };
+
+  /** "Confirmar que são Diferentes" em lote — fecha os alertas, nada arquiva. */
+  const dismissBatch = async () => {
+    if (selectedPairs.size === 0) return;
+    setBulkBusy('dismiss');
+    try {
+      const result = await apiFetch<{ dismissed: number }>('/api/duplicates/dismiss-batch', {
+        method: 'POST',
+        json: { ids: [...selectedPairs] },
+      });
+      onNotice(`${result.dismissed.toLocaleString('pt-BR')} par(es) confirmados como produtos diferentes. Nada foi arquivado.`);
+      setSelectedPairs(new Set());
+      await load();
+    } catch {
+      onNotice('Não foi possível confirmar os pares selecionados.');
+    } finally {
+      setBulkBusy(null);
+    }
+  };
+
+  /** "Mesclar e Arquivar" em lote — respeita o mestre escolhido em cada par. */
+  const mergeBatch = async () => {
+    const mergeable = data.duplicates
+      .filter((pair) => selectedPairs.has(pair.alert_id) && pair.ai_verdict === 'same_product')
+      .map((pair) => {
+        const masterId = masters.get(pair.alert_id) ?? pair.product_id;
+        const archiveProductId = masterId === pair.product_id ? pair.other_product_id : pair.product_id;
+        return archiveProductId ? { alertId: pair.alert_id, archiveProductId } : null;
+      })
+      .filter((pair): pair is { alertId: string; archiveProductId: string } => pair !== null);
+    if (mergeable.length === 0) {
+      onNotice('Nenhum par selecionado foi confirmado como o mesmo produto pela IA.');
+      return;
+    }
+    const skipped = selectedPairs.size - mergeable.length;
+    const warning = skipped > 0 ? ` (${skipped} sem confirmação da IA serão ignorados)` : '';
+    if (!window.confirm(`Mesclar e arquivar ${mergeable.length} par(es)? Ação local — o Bling não muda.${warning}`)) return;
+    setBulkBusy('merge');
+    try {
+      const result = await apiFetch<{ merged: number; skipped: number }>('/api/duplicates/merge-batch', {
+        method: 'POST',
+        json: { pairs: mergeable },
+      });
+      onNotice(
+        `${result.merged.toLocaleString('pt-BR')} par(es) mesclados e arquivados` +
+          (result.skipped > 0 ? `; ${result.skipped} ignorado(s) por falta de confirmação da IA.` : '.')
+      );
+      setSelectedPairs(new Set());
+      await load();
+    } catch {
+      onNotice('Não foi possível mesclar os pares selecionados.');
+    } finally {
+      setBulkBusy(null);
+    }
+  };
+
+  /** Botão de topo: resolve todos os alertas que a IA marcou como diferentes. */
+  const dismissAllDifferent = async () => {
+    if (!window.confirm('Confirmar TODOS os pares que a IA marcou como diferentes? Nada será arquivado.')) return;
+    setBulkBusy('different');
+    try {
+      const result = await apiFetch<{ resolved: number }>('/api/duplicates/dismiss-different', { method: 'POST' });
+      onNotice(`${result.resolved.toLocaleString('pt-BR')} alerta(s) de produtos diferentes resolvidos.`);
+      await load();
+    } catch {
+      onNotice('Não foi possível limpar os pares diferentes.');
+    } finally {
+      setBulkBusy(null);
+    }
+  };
+
+  /** Botão de topo: arquiva todos os candidatos que a IA marcou como descartáveis. */
+  const archiveAllDisposable = async () => {
+    const count = data.fragile.filter((item) => item.ai_verdict === 'disposable').length;
+    if (count === 0) return;
+    const extra = inactivateErp ? ' e inativa no Bling' : ' (o Bling não muda)';
+    if (!window.confirm(`Arquivar TODOS os ${count} cadastro(s) que a IA marcou como descartáveis${extra}?`)) return;
+    setBulkBusy('disposable');
+    try {
+      const result = await apiFetch<{ archived: number; erpCalls: number }>(
+        '/api/admin/ai/saneamento/archive-disposable',
+        { method: 'POST', json: { inactivateInErp: inactivateErp } }
+      );
+      onNotice(
+        `${result.archived.toLocaleString('pt-BR')} cadastro(s) descartáveis arquivados` +
+          (result.erpCalls > 0 ? ` e ${result.erpCalls} inativados no Bling.` : '.')
+      );
+      setSelectedFragile(new Set());
+      await load();
+    } catch (error) {
+      onNotice(error instanceof Error ? error.message : 'Não foi possível arquivar os descartáveis.');
+    } finally {
+      setBulkBusy(null);
+    }
+  };
+
   if (loading) {
     return (
       <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
@@ -216,7 +332,29 @@ export function SaneamentoPanel({
       </div>
 
       <section aria-label="Duplicidades">
-        <h2 className="text-sm font-bold text-text-primary">Duplicidades ({data.duplicates.length})</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={data.duplicates.length > 0 && data.duplicates.every((pair) => selectedPairs.has(pair.alert_id))}
+              onChange={toggleAllPairs}
+              aria-label="Selecionar todas as duplicidades"
+              className="h-4 w-4 accent-emerald-700"
+            />
+            <h2 className="text-sm font-bold text-text-primary">Duplicidades ({data.duplicates.length})</h2>
+          </div>
+          {data.duplicates.some((pair) => pair.ai_verdict === 'different') && (
+            <button
+              type="button"
+              onClick={() => void dismissAllDifferent()}
+              disabled={bulkBusy !== null}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+            >
+              {bulkBusy === 'different' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+              Limpar Todos os &quot;Diferentes&quot; da IA
+            </button>
+          )}
+        </div>
         {data.duplicates.length === 0 ? (
           <p className="mt-2 rounded-xl border border-border-color bg-bg-surface px-4 py-6 text-center text-xs text-text-muted">
             Nenhuma duplicidade aberta no momento.
@@ -225,6 +363,18 @@ export function SaneamentoPanel({
           <div className="mt-2 space-y-2">
             {data.duplicates.map((pair) => (
               <article key={pair.alert_id} className="rounded-xl border border-border-color bg-bg-surface px-4 py-3">
+                <div className="flex items-center gap-2.5 pb-2">
+                  <input
+                    type="checkbox"
+                    checked={selectedPairs.has(pair.alert_id)}
+                    onChange={() => togglePair(pair.alert_id)}
+                    aria-label={`Selecionar par ${pair.name ?? pair.erp_sku ?? pair.alert_id}`}
+                    className="h-4 w-4 shrink-0 accent-emerald-700"
+                  />
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-text-muted">
+                    Par duplicado
+                  </span>
+                </div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   {[
                     { id: pair.product_id, name: pair.name, sku: pair.erp_sku, erp: pair.erp_id },
@@ -287,18 +437,40 @@ export function SaneamentoPanel({
 
       <section aria-label="Cadastros frágeis">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-bold text-text-primary">
-            Cadastros frágeis ({data.fragile.length})
-          </h2>
-          <button
-            type="button"
-            onClick={() => void archiveSelected()}
-            disabled={selectedFragile.size === 0 || batchBusy}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            Arquivar selecionados ({selectedFragile.size})
-          </button>
+          <div className="flex items-center gap-2.5">
+            <input
+              type="checkbox"
+              checked={data.fragile.length > 0 && data.fragile.every((item) => selectedFragile.has(item.product_id))}
+              onChange={toggleAllFragile}
+              aria-label="Selecionar todos os cadastros frágeis"
+              className="h-4 w-4 accent-red-700"
+            />
+            <h2 className="text-sm font-bold text-text-primary">
+              Cadastros frágeis ({data.fragile.length})
+            </h2>
+          </div>
+          <div className="flex items-center gap-2">
+            {data.fragile.some((item) => item.ai_verdict === 'disposable') && (
+              <button
+                type="button"
+                onClick={() => void archiveAllDisposable()}
+                disabled={bulkBusy !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-700/50 bg-bg-surface px-3 py-1.5 text-xs font-semibold text-red-700 disabled:opacity-50 dark:text-red-300"
+              >
+                {bulkBusy === 'disposable' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                Arquivar Todos os &quot;Descartáveis&quot; ({data.fragile.filter((item) => item.ai_verdict === 'disposable').length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void archiveSelected()}
+              disabled={selectedFragile.size === 0 || batchBusy || bulkBusy !== null}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+            >
+              {batchBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+              Arquivar selecionados ({selectedFragile.size})
+            </button>
+          </div>
         </div>
         {data.fragile.length === 0 ? (
           <p className="mt-2 rounded-xl border border-border-color bg-bg-surface px-4 py-6 text-center text-xs text-text-muted">
@@ -342,6 +514,63 @@ export function SaneamentoPanel({
         <Sparkles className="h-3 w-3" aria-hidden="true" />
         A IA só classifica — arquivar é sempre decisão do operador e nunca apaga o cadastro.
       </p>
+
+      {(selectedPairs.size > 0 || selectedFragile.size > 0) && (
+        <div
+          role="region"
+          aria-label="Ações em massa"
+          className="fixed bottom-6 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-full border border-border-color bg-bg-base px-4 py-2 text-xs text-text-primary shadow-2xl"
+        >
+          <span className="font-semibold tabular-nums">
+            {(selectedPairs.size + selectedFragile.size).toLocaleString('pt-BR')}{' '}
+            {selectedPairs.size + selectedFragile.size === 1 ? 'item selecionado' : 'itens selecionados'}
+          </span>
+          {selectedPairs.size > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => void dismissBatch()}
+                disabled={bulkBusy !== null}
+                className="inline-flex items-center gap-1 rounded-full bg-sky-700 px-3 py-1 font-semibold text-white disabled:opacity-50"
+              >
+                {bulkBusy === 'dismiss' ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                Confirmar que são Diferentes ({selectedPairs.size})
+              </button>
+              <button
+                type="button"
+                onClick={() => void mergeBatch()}
+                disabled={bulkBusy !== null}
+                className="inline-flex items-center gap-1 rounded-full bg-orange-700 px-3 py-1 font-semibold text-white disabled:opacity-50"
+              >
+                {bulkBusy === 'merge' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Archive className="h-3 w-3" />}
+                Mesclar e Arquivar ({selectedPairs.size})
+              </button>
+            </>
+          )}
+          {selectedFragile.size > 0 && (
+            <button
+              type="button"
+              onClick={() => void archiveSelected()}
+              disabled={batchBusy || bulkBusy !== null}
+              className="inline-flex items-center gap-1 rounded-full bg-red-700 px-3 py-1 font-semibold text-white disabled:opacity-50"
+            >
+              {batchBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
+              Arquivar Selecionados ({selectedFragile.size})
+            </button>
+          )}
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded-full border border-border-color px-3 py-1 font-semibold"
+            onClick={() => {
+              setSelectedPairs(new Set());
+              setSelectedFragile(new Set());
+            }}
+          >
+            <X className="h-3 w-3" />
+            Limpar Seleção
+          </button>
+        </div>
+      )}
     </div>
   );
 }

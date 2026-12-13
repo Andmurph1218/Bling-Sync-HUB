@@ -281,6 +281,123 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     expect(status.rows[0].status).toBe('dismissed');
   });
 
+  it('dismiss-batch resolve pares selecionados sem arquivar nada', async () => {
+    const a = await insertProduct({ erpId: '700', sku: 'DB-A', name: 'Par A' });
+    const b = await insertProduct({ erpId: '701', sku: 'DB-B', name: 'Par B' });
+    const c = await insertProduct({ erpId: '702', sku: 'DB-C', name: 'Par C' });
+    const d = await insertProduct({ erpId: '703', sku: 'DB-D', name: 'Par D' });
+    const alertA = await query<{ id: string }>(
+      `INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status) VALUES ($1,'erp_sku','701','open') RETURNING id::text AS id`, [a]);
+    await query(`INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status) VALUES ($1,'erp_sku','700','open')`, [b]);
+    const alertC = await query<{ id: string }>(
+      `INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status) VALUES ($1,'erp_sku','703','open') RETURNING id::text AS id`, [c]);
+    await query(`INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status) VALUES ($1,'erp_sku','702','open')`, [d]);
+
+    const res = await request(app)
+      .post('/api/duplicates/dismiss-batch')
+      .set('Cookie', cookies.get('operator')!)
+      .send({ ids: [alertA.rows[0].id, alertC.rows[0].id] });
+    expect(res.status).toBe(200);
+    expect(res.body.dismissed).toBe(2);
+
+    const alerts = await query<{ status: string }>(
+      `SELECT status FROM duplicate_alerts WHERE product_id IN ($1,$2,$3,$4)`, [a, b, c, d]);
+    expect(alerts.rows.every((row) => row.status === 'resolved')).toBe(true);
+    const products = await query<{ archived_at: string | null }>(
+      `SELECT archived_at FROM master_products WHERE id IN ($1,$2,$3,$4)`, [a, b, c, d]);
+    expect(products.rows.every((row) => row.archived_at === null)).toBe(true);
+  });
+
+  it('dismiss-different limpa só os pares que a IA marcou como diferentes', async () => {
+    const a = await insertProduct({ erpId: '710', sku: 'DD-A', name: 'Dif A' });
+    const b = await insertProduct({ erpId: '711', sku: 'DD-B', name: 'Dif B' });
+    const s = await insertProduct({ erpId: '712', sku: 'DD-C', name: 'Same C' });
+    const t = await insertProduct({ erpId: '713', sku: 'DD-D', name: 'Same D' });
+    await query(`INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status, ai_verdict) VALUES ($1,'erp_sku','711','open','different')`, [a]);
+    await query(`INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status, ai_verdict) VALUES ($1,'erp_sku','710','open','different')`, [b]);
+    await query(`INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status, ai_verdict) VALUES ($1,'erp_sku','713','open','same_product')`, [s]);
+    await query(`INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status, ai_verdict) VALUES ($1,'erp_sku','712','open','same_product')`, [t]);
+
+    const res = await request(app)
+      .post('/api/duplicates/dismiss-different')
+      .set('Cookie', cookies.get('operator')!);
+    expect(res.status).toBe(200);
+    expect(res.body.resolved).toBe(2);
+
+    const remaining = await query<{ product_id: string; status: string }>(
+      `SELECT product_id::text AS product_id, status FROM duplicate_alerts
+       WHERE product_id IN ($1,$2,$3,$4)`, [a, b, s, t]);
+    const byProduct = new Map(remaining.rows.map((r) => [r.product_id, r.status]));
+    expect(byProduct.get(a)).toBe('resolved');
+    expect(byProduct.get(b)).toBe('resolved');
+    expect(byProduct.get(s)).toBe('open');
+    expect(byProduct.get(t)).toBe('open');
+  });
+
+  it('merge-batch arquiva o lado escolhido e recusa pares que a IA não confirmou', async () => {
+    const s1 = await insertProduct({ erpId: '720', sku: 'MB-1', name: 'Mesmo 1' });
+    const s2 = await insertProduct({ erpId: '721', sku: 'MB-2', name: 'Mesmo 2' });
+    const d1 = await insertProduct({ erpId: '722', sku: 'MB-3', name: 'Diferente 3' });
+    const d2 = await insertProduct({ erpId: '723', sku: 'MB-4', name: 'Diferente 4' });
+    const alertSame = await query<{ id: string }>(
+      `INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status, ai_verdict) VALUES ($1,'erp_sku','721','open','same_product') RETURNING id::text AS id`, [s1]);
+    await query(`INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status, ai_verdict) VALUES ($1,'erp_sku','720','open','same_product')`, [s2]);
+    const alertDiff = await query<{ id: string }>(
+      `INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status, ai_verdict) VALUES ($1,'erp_sku','723','open','different') RETURNING id::text AS id`, [d1]);
+    await query(`INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status, ai_verdict) VALUES ($1,'erp_sku','722','open','different')`, [d2]);
+
+    const res = await request(app)
+      .post('/api/duplicates/merge-batch')
+      .set('Cookie', cookies.get('operator')!)
+      .send({ pairs: [
+        { alertId: alertSame.rows[0].id, archiveProductId: s2 },
+        { alertId: alertDiff.rows[0].id, archiveProductId: d2 }, // trava: different não pode mesclar
+      ] });
+    expect(res.status).toBe(200);
+    expect(res.body.merged).toBe(1);
+    expect(res.body.skipped).toBe(1);
+
+    const archived = await query<{ id: string; arch: boolean }>(
+      `SELECT id::text AS id, (archived_at IS NOT NULL) AS arch FROM master_products WHERE id IN ($1,$2,$3,$4)`, [s1, s2, d1, d2]);
+    const byId = new Map(archived.rows.map((r) => [r.id, r.arch]));
+    expect(byId.get(s2)).toBe(true);
+    expect(byId.get(s1)).toBe(false);
+    expect(byId.get(d2)).toBe(false);
+
+    const alerts = await query<{ product_id: string; status: string }>(
+      `SELECT product_id::text AS product_id, status FROM duplicate_alerts WHERE product_id IN ($1,$2,$3,$4)`, [s1, s2, d1, d2]);
+    const byProduct = new Map(alerts.rows.map((r) => [r.product_id, r.status]));
+    expect(byProduct.get(s2)).toBe('merged');
+    expect(byProduct.get(s1)).toBe('resolved');
+    expect(byProduct.get(d1)).toBe('open');
+    expect(byProduct.get(d2)).toBe('open');
+  });
+
+  it('archive-disposable arquiva só os candidatos marcados pela IA, sem tocar o ERP', async () => {
+    const trash = await insertProduct({ erpId: '800', sku: 'DSP-1', name: 'DSP-1' });
+    const keep = await insertProduct({ erpId: '801', sku: 'KEP-1', name: 'Produto que vale manter' });
+    await query(`INSERT INTO catalog_fragile_candidates (product_id, criteria_count, criteria, ai_verdict)
+                 VALUES ($1, 4, '["price","stock","image","name"]', 'disposable')`, [trash]);
+    await query(`INSERT INTO catalog_fragile_candidates (product_id, criteria_count, criteria, ai_verdict)
+                 VALUES ($1, 3, '["price","stock","image"]', 'useful')`, [keep]);
+
+    const before = erpCalls.length;
+    const res = await request(app)
+      .post('/api/admin/ai/saneamento/archive-disposable')
+      .set('Cookie', cookies.get('admin')!)
+      .send({});
+    expect(res.status).toBe(200);
+    expect(res.body.archived).toBeGreaterThanOrEqual(1); // há outro 'disposable' pendente de teste anterior
+    expect(res.body.erpCalls).toBe(0);
+    expect(erpCalls.length).toBe(before);
+
+    const state = await query<{ id: string; archived: boolean }>(
+      `SELECT id::text AS id, (archived_at IS NOT NULL) AS archived FROM master_products WHERE id IN ($1,$2)`, [trash, keep]);
+    const byId = new Map(state.rows.map((r) => [r.id, r.archived]));
+    expect(byId.get(trash)).toBe(true);
+    expect(byId.get(keep)).toBe(false);
+  });
+
   it('GET saneamento lista pares com veredito e frágeis pendentes', async () => {
     const res = await request(app).get('/api/admin/ai/saneamento').set('Cookie', cookies.get('admin')!);
     expect(res.status).toBe(200);

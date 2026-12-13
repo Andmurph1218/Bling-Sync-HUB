@@ -8,6 +8,133 @@ export const duplicatesRouter = Router();
 const reader = requireRole('admin', 'operator');
 const writer = requireRole('admin', 'operator');
 
+const batchDismissSchema = z.object({ ids: z.array(z.string().uuid()).min(1).max(500) });
+const batchMergeSchema = z.object({
+  pairs: z
+    .array(z.object({ alertId: z.string().uuid(), archiveProductId: z.string().uuid() }))
+    .min(1)
+    .max(500),
+});
+
+/**
+ * "Confirmar que são Diferentes" em lote: fecha cada alerta e seu espelho.
+ * Nenhum produto é arquivado e o ERP não é tocado.
+ */
+duplicatesRouter.post('/api/duplicates/dismiss-batch', writer, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = batchDismissSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'invalid_payload' });
+      return;
+    }
+    let dismissed = 0;
+    for (const id of parsed.data.ids) {
+      const alert = await query<{ product_id: string; external_id: string }>(
+        `SELECT product_id, external_id FROM duplicate_alerts
+         WHERE id = $1 AND status = 'open' AND conflict_type <> 'marketplace'`,
+        [id]
+      );
+      const row = alert.rows[0];
+      if (!row) continue;
+      const other = await query<{ id: string }>(
+        `SELECT id FROM master_products WHERE erp_id = $1 LIMIT 1`,
+        [row.external_id]
+      );
+      const updated = await query(
+        `UPDATE duplicate_alerts SET status = 'resolved', resolved_at = now()
+         WHERE status = 'open' AND conflict_type <> 'marketplace'
+           AND (product_id = $1 OR product_id = $2)`,
+        [row.product_id, other.rows[0]?.id ?? row.product_id]
+      );
+      if ((updated.rowCount ?? 0) > 0) dismissed += 1;
+    }
+    res.status(200).json({ dismissed });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * "Limpar Todos os Diferentes da IA": resolve em uma única chamada todos os
+ * alertas abertos que a IA marcou como produtos diferentes (par inteiro,
+ * porque o veredito fica gravado nos dois lados do espelho).
+ */
+duplicatesRouter.post('/api/duplicates/dismiss-different', writer, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const updated = await query(
+      `UPDATE duplicate_alerts SET status = 'resolved', resolved_at = now()
+       WHERE status = 'open' AND conflict_type <> 'marketplace' AND ai_verdict = 'different'`
+    );
+    res.status(200).json({ resolved: updated.rowCount ?? 0 });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * "Mesclar e Arquivar" em lote. Trava de segurança: só pares que a IA
+ * confirmou como o mesmo produto podem ser arquivados por aqui — veredito
+ * 'different' ou ausente faz o par ser pulado. ERP nunca é tocado nesta rota.
+ */
+duplicatesRouter.post('/api/duplicates/merge-batch', writer, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = batchMergeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'invalid_payload' });
+      return;
+    }
+    let merged = 0;
+    let skipped = 0;
+    for (const pair of parsed.data.pairs) {
+      const alert = await query<{
+        product_id: string;
+        external_id: string;
+        ai_verdict: string | null;
+      }>(
+        `SELECT product_id, external_id, ai_verdict FROM duplicate_alerts
+         WHERE id = $1 AND status = 'open' AND conflict_type <> 'marketplace'`,
+        [pair.alertId]
+      );
+      const row = alert.rows[0];
+      if (!row || row.ai_verdict !== 'same_product') {
+        skipped += 1;
+        continue;
+      }
+      const other = await query<{ id: string }>(
+        `SELECT id FROM master_products WHERE erp_id = $1 LIMIT 1`,
+        [row.external_id]
+      );
+      const otherId = other.rows[0]?.id ?? null;
+      if (pair.archiveProductId !== row.product_id && pair.archiveProductId !== otherId) {
+        skipped += 1;
+        continue;
+      }
+      const masterId = pair.archiveProductId === row.product_id ? otherId : row.product_id;
+      await query(
+        `UPDATE master_products SET archived_at = COALESCE(archived_at, now()), updated_at = now()
+         WHERE id = $1`,
+        [pair.archiveProductId]
+      );
+      await query(
+        `UPDATE duplicate_alerts SET status = 'merged', resolved_at = now()
+         WHERE status = 'open' AND conflict_type <> 'marketplace' AND product_id = $1`,
+        [pair.archiveProductId]
+      );
+      if (masterId) {
+        await query(
+          `UPDATE duplicate_alerts SET status = 'resolved', resolved_at = now()
+           WHERE status = 'open' AND conflict_type <> 'marketplace' AND product_id = $1`,
+          [masterId]
+        );
+      }
+      merged += 1;
+    }
+    res.status(200).json({ merged, skipped });
+  } catch (error) {
+    next(error);
+  }
+});
+
 const resolveSchema = z.object({
   action: z.enum(['link', 'archive', 'dismiss']),
   /** "Mesclar e Arquivar": produto a arquivar (o duplicado). Default: o do alerta. */

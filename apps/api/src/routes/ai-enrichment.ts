@@ -325,6 +325,77 @@ aiEnrichmentRouter.post('/api/admin/ai/saneamento/archive', reader, async (req: 
   }
 });
 
+/**
+ * "Arquivar Todos os Descartáveis": arquiva em lote, localmente, todos os
+ * candidatos frágeis pendentes que a IA classificou como descartáveis.
+ * O ERP só é tocado se um admin passar inactivateInErp=true.
+ */
+aiEnrichmentRouter.post('/api/admin/ai/saneamento/archive-disposable', reader, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = z.object({ inactivateInErp: z.boolean().optional().default(false) }).safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'invalid_payload' });
+      return;
+    }
+    if (parsed.data.inactivateInErp && !req.user?.roles?.includes('admin')) {
+      res.status(403).json({ error: 'admin_required', message: 'Inativar no ERP exige perfil admin.' });
+      return;
+    }
+    const targets = await query<{ product_id: string; erp_id: string }>(
+      `SELECT c.product_id::text AS product_id, mp.erp_id
+       FROM catalog_fragile_candidates c
+       JOIN master_products mp ON mp.id = c.product_id
+       WHERE c.status = 'pending' AND c.ai_verdict = 'disposable' AND mp.archived_at IS NULL`
+    );
+
+    let erpCalls = 0;
+    if (parsed.data.inactivateInErp) {
+      await loadConnectors();
+      const erp = activeErpConnector();
+      if (!erp.updateProductData) {
+        res.status(501).json({ error: 'erp_readonly', message: 'O ERP ativo não aceita escrita de cadastro.' });
+        return;
+      }
+      for (const target of targets.rows) {
+        await erp.updateProductData(target.erp_id, { status: 'I' });
+        erpCalls += 1;
+      }
+    }
+
+    const archived = await withTransaction(async (client) => {
+      let count = 0;
+      for (const target of targets.rows) {
+        const updated = await client.query<{ id: string }>(
+          `UPDATE master_products SET archived_at = COALESCE(archived_at, now()), updated_at = now()
+           WHERE id = $1 AND archived_at IS NULL
+           RETURNING id::text AS id`,
+          [target.product_id]
+        );
+        if (!updated.rows[0]) continue;
+        count += 1;
+        await client.query(
+          `UPDATE catalog_fragile_candidates SET status = 'archived', reviewed_at = now()
+           WHERE product_id = $1 AND status = 'pending'`,
+          [target.product_id]
+        );
+        await client.query(
+          `UPDATE duplicate_alerts SET status = 'merged', resolved_at = now()
+           WHERE status = 'open' AND conflict_type IN ('erp_sku','erp_ean') AND product_id = $1`,
+          [target.product_id]
+        );
+      }
+      return count;
+    });
+    res.status(200).json({ archived, erpCalls });
+  } catch (error) {
+    if (isQuotaGuardError(error)) {
+      res.status(503).json({ error: 'quota_guard_unavailable', message: QUOTA_GUARD_MESSAGE });
+      return;
+    }
+    next(error);
+  }
+});
+
 aiEnrichmentRouter.post('/api/admin/ai/suggestions/:id/reject', admin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const updated = await query<{ id: string }>(
