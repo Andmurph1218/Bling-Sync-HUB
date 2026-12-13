@@ -1,9 +1,10 @@
 import { NextFunction, Request, Response, Router } from 'express';
+import { z } from 'zod';
 import { requireRole } from '../auth/middleware.js';
 import { loadConnectors } from '../connectors/load.js';
 import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
-import { enqueueAiTestBatch } from '../queues/ai-enrichment-worker.js';
+import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan } from '../queues/ai-enrichment-worker.js';
 
 export const aiEnrichmentRouter = Router();
 const admin = requireRole('admin');
@@ -162,6 +163,162 @@ aiEnrichmentRouter.post('/api/admin/ai/suggestions/:id/approve', admin, async (r
     const statusCode = (error as { statusCode?: number }).statusCode;
     if (statusCode) {
       res.status(statusCode).json({ error: 'suggestion_error', message: (error as Error).message });
+      return;
+    }
+    next(error);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Saneamento: varreduras de duplicidade/fragilidade e arquivamento local.
+// ---------------------------------------------------------------------------
+
+aiEnrichmentRouter.post('/api/admin/ai/dedup-scan', admin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.status(202).json(await enqueueDedupScan());
+  } catch (error) {
+    next(error);
+  }
+});
+
+aiEnrichmentRouter.post('/api/admin/ai/fragile-scan', admin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.status(202).json(await enqueueFragileScan());
+  } catch (error) {
+    next(error);
+  }
+});
+
+interface SaneamentoDuplicateRow {
+  alert_id: string;
+  product_id: string;
+  erp_id: string;
+  name: string | null;
+  erp_sku: string | null;
+  conflict_type: string;
+  other_product_id: string | null;
+  other_erp_id: string | null;
+  other_name: string | null;
+  other_sku: string | null;
+  ai_verdict: string | null;
+  ai_justification: string | null;
+}
+
+interface SaneamentoFragileRow {
+  candidate_id: string;
+  product_id: string;
+  name: string | null;
+  erp_sku: string | null;
+  criteria_count: number;
+  criteria: string[];
+  ai_verdict: string | null;
+  ai_justification: string | null;
+}
+
+/** Lista o par canônico de cada duplicidade aberta e os frágeis aguardando decisão. */
+aiEnrichmentRouter.get('/api/admin/ai/saneamento', reader, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const duplicates = await query<SaneamentoDuplicateRow>(
+      `SELECT a.id::text AS alert_id, a.product_id::text AS product_id,
+              mp.erp_id, mp.name, mp.erp_sku, a.conflict_type,
+              other.id::text AS other_product_id, other.erp_id AS other_erp_id,
+              other.name AS other_name, other.erp_sku AS other_sku,
+              a.ai_verdict, a.ai_justification
+       FROM duplicate_alerts a
+       JOIN master_products mp ON mp.id = a.product_id
+       LEFT JOIN master_products other ON other.erp_id = a.external_id
+       WHERE a.status = 'open'
+         AND a.conflict_type IN ('erp_sku', 'erp_ean')
+         AND mp.archived_at IS NULL
+         AND mp.erp_id < a.external_id
+       ORDER BY a.ai_verdict IS NULL, a.created_at
+       LIMIT 200`
+    );
+    const fragile = await query<SaneamentoFragileRow>(
+      `SELECT c.id::text AS candidate_id, c.product_id::text AS product_id,
+              mp.name, mp.erp_sku, c.criteria_count, c.criteria,
+              c.ai_verdict, c.ai_justification
+       FROM catalog_fragile_candidates c
+       JOIN master_products mp ON mp.id = c.product_id
+       WHERE c.status = 'pending'
+       ORDER BY c.ai_verdict = 'disposable' DESC, c.criteria_count DESC, c.created_at
+       LIMIT 200`
+    );
+    res.status(200).json({ duplicates: duplicates.rows, fragile: fragile.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+const archiveSchema = z.object({
+  productIds: z.array(z.string().uuid()).min(1).max(500),
+  inactivateInErp: z.boolean().optional().default(false),
+});
+
+/**
+ * Arquivamento em lote: UPDATE local em master_products + fecha o candidato
+ * frágil. O ERP só é tocado se um admin passar inactivateInErp=true —
+ * operador pedindo inativação recebe 403 em vez de ignorar o flag.
+ */
+aiEnrichmentRouter.post('/api/admin/ai/saneamento/archive', reader, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = archiveSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'invalid_payload', message: 'Envie productIds (uuid) para arquivar.' });
+      return;
+    }
+    const { productIds, inactivateInErp } = parsed.data;
+    if (inactivateInErp && !req.user?.roles?.includes('admin')) {
+      res.status(403).json({ error: 'admin_required', message: 'Inativar no ERP exige perfil admin.' });
+      return;
+    }
+
+    let erpCalls = 0;
+    if (inactivateInErp) {
+      await loadConnectors();
+      const erp = activeErpConnector();
+      if (!erp.updateProductData) {
+        res.status(501).json({ error: 'erp_readonly', message: 'O ERP ativo não aceita escrita de cadastro.' });
+        return;
+      }
+      const targets = await query<{ erp_id: string }>(
+        `SELECT erp_id FROM master_products WHERE archived_at IS NULL AND id IN (${productIds.map((_, i) => `$${i + 1}`).join(',')})`,
+        productIds
+      );
+      for (const target of targets.rows) {
+        await erp.updateProductData(target.erp_id, { status: 'I' });
+        erpCalls += 1;
+      }
+    }
+
+    const archived = await withTransaction(async (client) => {
+      let count = 0;
+      for (const productId of productIds) {
+        const updated = await client.query<{ id: string }>(
+          `UPDATE master_products SET archived_at = COALESCE(archived_at, now()), updated_at = now()
+           WHERE id = $1 AND archived_at IS NULL
+           RETURNING id::text AS id`,
+          [productId]
+        );
+        if (!updated.rows[0]) continue;
+        count += 1;
+        await client.query(
+          `UPDATE catalog_fragile_candidates SET status = 'archived', reviewed_at = now()
+           WHERE product_id = $1 AND status = 'pending'`,
+          [productId]
+        );
+        await client.query(
+          `UPDATE duplicate_alerts SET status = 'merged', resolved_at = now()
+           WHERE status = 'open' AND conflict_type IN ('erp_sku','erp_ean') AND product_id = $1`,
+          [productId]
+        );
+      }
+      return count;
+    });
+    res.status(200).json({ archived, erpCalls });
+  } catch (error) {
+    if (isQuotaGuardError(error)) {
+      res.status(503).json({ error: 'quota_guard_unavailable', message: QUOTA_GUARD_MESSAGE });
       return;
     }
     next(error);

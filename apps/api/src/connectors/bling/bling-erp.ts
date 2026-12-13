@@ -48,6 +48,8 @@ export interface ErpProductUpdateInput {
   title?: string;
   description?: string;
   ncm?: string;
+  /** 'A' ativo / 'I' inativo no Bling. Só vai quando o admin pede explicitamente. */
+  status?: 'A' | 'I';
 }
 
 export interface BlingCatalogReader {
@@ -553,6 +555,7 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
     if (data.title?.trim()) body.nome = data.title.trim();
     if (data.description?.trim()) body.descricao = data.description;
     if (data.ncm?.trim()) body.tributacao = { ncm: data.ncm.replace(/\D/g, '').slice(0, 8) };
+    if (data.status === 'A' || data.status === 'I') body.situacao = data.status;
     const path = `/produtos/${encodeURIComponent(externalId)}`;
     const res = await this.call<unknown>('PATCH', path, body);
     if (res.status >= 400) throw new ErpRejectedError(blingRejectionMessage(res.data, res.status));
@@ -729,7 +732,7 @@ export class BlingErpConnector implements ErpConnector {
   /** Escrita parcial no cadastro do ERP. Sem campos úteis, não gasta cota. */
   async updateProductData(erpId: string, data: ErpProductUpdateInput): Promise<void> {
     if (!this.reader.update) throw new ErpRejectedError('Este conector de ERP não aceita escrita de cadastro.');
-    if (!data.title?.trim() && !data.description?.trim() && !data.ncm?.trim()) return;
+    if (!data.title?.trim() && !data.description?.trim() && !data.ncm?.trim() && !data.status) return;
     await this.reader.update(erpId, data);
   }
 

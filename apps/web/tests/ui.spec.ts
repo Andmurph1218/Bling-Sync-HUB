@@ -66,6 +66,23 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
       }],
     };
     else if (path === '/api/admin/ai/enrich-test-batch') data = { accepted: true, queued: 50 };
+    else if (path === '/api/admin/ai/saneamento') data = {
+      duplicates: [{
+        alert_id: 'a1', product_id: 'pa', erp_id: '100', name: 'Protetor ATL-389 150V', erp_sku: 'ATL-389',
+        conflict_type: 'erp_sku', other_product_id: 'pb', other_erp_id: '200',
+        other_name: 'Protetor Contra Surtos 150V', other_sku: 'ATL-389B',
+        ai_verdict: 'same_product', ai_justification: 'mesmo produto físico',
+      }],
+      fragile: [{
+        candidate_id: 'c1', product_id: 'pf', name: 'XYZ123', erp_sku: 'XYZ123',
+        criteria_count: 4, criteria: ['price', 'stock', 'image', 'name'],
+        ai_verdict: 'disposable', ai_justification: 'parece cadastro de teste',
+      }],
+    };
+    else if (path === '/api/admin/ai/dedup-scan') data = { accepted: true, queued: 1 };
+    else if (path === '/api/admin/ai/fragile-scan') data = { accepted: true, queued: 1 };
+    else if (path === '/api/admin/ai/saneamento/archive') data = { archived: 1, erpCalls: 0 };
+    else if (path === '/api/duplicates/a1/resolve') data = { id: 'a1', status: 'resolved', action: 'archive' };
     else if (path === '/api/admin/ai/suggestions/s1/approve') data = { id: 's1', approved: true };
     else if (path === '/api/admin/ai/suggestions/s1/reject') data = { id: 's1', rejected: true };
     else if (path === '/api/admin/sync-category-mappings') data = { provider: 'bling', mappings: 2 };
@@ -433,4 +450,40 @@ test('problemas: lote de IA envia 50 produtos e painel aprova e rejeita sugestõ
   await page.getByRole('button', { name: 'Aprovar', exact: true }).click();
   await approve;
   await expect(page.getByRole('status').filter({ hasText: 'gravada no Bling' })).toBeVisible();
+});
+
+test('problemas: aba Saneamento lista duplicidades e frágeis, arquiva sem tocar o ERP', async ({ page }) => {
+  await fixtures(page, 'light');
+  page.on('dialog', (dialog) => void dialog.accept());
+  await page.goto(`${base}/problemas`);
+
+  await page.getByRole('button', { name: /Saneamento do Catálogo/ }).click();
+  await expect(page.getByText('Protetor ATL-389 150V')).toBeVisible();
+  await expect(page.getByText('Protetor Contra Surtos 150V')).toBeVisible();
+  await expect(page.getByText('IA: mesmo produto')).toBeVisible();
+  await expect(page.getByText('XYZ123').first()).toBeVisible();
+  await expect(page.getByText('IA: descartável')).toBeVisible();
+
+  // Mesclar e arquivar: mantém o mestre (radio A) e manda archiveProductId do outro.
+  const merge = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === '/api/duplicates/a1/resolve' && req.method() === 'POST'
+    && req.postDataJSON()?.archiveProductId === 'pb');
+  await page.getByRole('button', { name: 'Mesclar e Arquivar', exact: true }).click();
+  await merge;
+  await expect(page.getByRole('status').filter({ hasText: 'Duplicado arquivado' })).toBeVisible();
+});
+
+test('problemas: saneamento arquiva frágil selecionado sem inativar o ERP por padrão', async ({ page }) => {
+  await fixtures(page, 'light');
+  page.on('dialog', (dialog) => void dialog.accept());
+  await page.goto(`${base}/problemas`);
+
+  await page.getByRole('button', { name: /Saneamento do Catálogo/ }).click();
+  const archive = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === '/api/admin/ai/saneamento/archive' && req.method() === 'POST'
+    && req.postDataJSON()?.inactivateInErp === false);
+  await page.getByRole('checkbox', { name: 'Selecionar XYZ123' }).check();
+  await page.getByRole('button', { name: /Arquivar selecionados/ }).click();
+  await archive;
+  await expect(page.getByRole('status').filter({ hasText: 'arquivados' })).toBeVisible();
 });

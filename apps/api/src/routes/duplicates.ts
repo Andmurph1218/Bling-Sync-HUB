@@ -10,6 +10,10 @@ const writer = requireRole('admin', 'operator');
 
 const resolveSchema = z.object({
   action: z.enum(['link', 'archive']),
+  /** "Mesclar e Arquivar": produto a arquivar (o duplicado). Default: o do alerta. */
+  archiveProductId: z.string().uuid().optional(),
+  /** Inativa o cadastro no ERP também — só admin, desligado por padrão. */
+  inactivateInErp: z.boolean().optional().default(false),
 });
 
 duplicatesRouter.get('/api/duplicates', reader, async (_req: Request, res: Response, next: NextFunction) => {
@@ -91,10 +95,47 @@ duplicatesRouter.post('/api/duplicates/:id/resolve', writer, async (req: Request
         res.status(400).json({ error: 'archive_requires_erp' });
         return;
       }
+      if (parsed.data.inactivateInErp && !req.user?.roles?.includes('admin')) {
+        res.status(403).json({ error: 'admin_required', message: 'Inativar no ERP exige perfil admin.' });
+        return;
+      }
+      const archiveId = parsed.data.archiveProductId ?? row.product_id;
+      if (parsed.data.inactivateInErp) {
+        const target = await query<{ erp_id: string }>(
+          `SELECT erp_id FROM master_products WHERE id = $1`, [archiveId]
+        );
+        if (target.rows[0]) {
+          const { loadConnectors } = await import('../connectors/load.js');
+          const { activeErpConnector } = await import('../connectors/strategy/factory.js');
+          await loadConnectors();
+          const erp = activeErpConnector();
+          if (!erp.updateProductData) {
+            res.status(501).json({ error: 'erp_readonly', message: 'O ERP ativo não aceita escrita de cadastro.' });
+            return;
+          }
+          await erp.updateProductData(target.rows[0].erp_id, { status: 'I' });
+        }
+      }
       await query(
         `UPDATE master_products SET archived_at = COALESCE(archived_at, now()), updated_at = now() WHERE id = $1`,
-        [row.product_id]
+        [archiveId]
       );
+      // O produto arquivado sai como 'merged'; quem ficou (mestre) como 'resolved'.
+      await query(
+        `UPDATE duplicate_alerts SET status = 'merged', resolved_at = now()
+         WHERE status = 'open' AND conflict_type <> 'marketplace' AND product_id = $1`,
+        [archiveId]
+      );
+      const masterId = archiveId === row.product_id ? null : row.product_id;
+      if (masterId) {
+        await query(
+          `UPDATE duplicate_alerts SET status = 'resolved', resolved_at = now()
+           WHERE status = 'open' AND conflict_type <> 'marketplace' AND product_id = $1`,
+          [masterId]
+        );
+      }
+      res.status(200).json({ id: row.id, status: 'resolved', action: parsed.data.action });
+      return;
     }
     await query(
       `UPDATE duplicate_alerts

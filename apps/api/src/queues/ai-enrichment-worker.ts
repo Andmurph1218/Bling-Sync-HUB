@@ -3,6 +3,7 @@ import { Redis } from 'ioredis';
 import { env } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
+import { processFragileJob, selectFragileCandidates } from '../services/fragile-catalog.service.js';
 import { GeminiEnrichmentService } from '../services/gemini-enrichment.service.js';
 import { recordDeadLetter } from './dead-letters.js';
 
@@ -10,8 +11,10 @@ export const AI_ENRICHMENT_QUEUE_NAME = 'ai-enrichment-queue';
 /** Espaçamento entre produtos: protege o Gemini e a cota do Bling na aprovação. */
 export const AI_ENRICHMENT_DELAY_MS = 2_000;
 
+/** 'enrich' usa productId; 'dedup' usa alertId; 'fragile' usa productId. */
 interface AiEnrichJob {
-  productId: string;
+  productId?: string;
+  alertId?: string;
 }
 
 let queue: Queue<AiEnrichJob> | null = null;
@@ -73,6 +76,108 @@ export async function enqueueAiTestBatch(): Promise<{ accepted: true; queued: nu
   const productIds = await selectAiEnrichmentCandidates(env.AI_BATCH_SIZE);
   for (const productId of productIds) await enqueueProduct(productId);
   return { accepted: true, queued: productIds.length };
+}
+
+// ---------------------------------------------------------------------------
+// Saneamento: deduplicação por IA (1 alerta canônico por par) e frágeis.
+// ---------------------------------------------------------------------------
+
+async function enqueueJob(name: string, data: AiEnrichJob, jobId: string): Promise<void> {
+  if (enqueueForTests && data.productId && name === 'enrich') {
+    await enqueueForTests(data.productId);
+    return;
+  }
+  await getAiQueue().add(name, data, {
+    jobId, removeOnComplete: 50, removeOnFail: 20, attempts: 3,
+  });
+}
+
+/**
+ * Um alerta 'open' por par espelhado: o canônico é o do produto com menor erp_id
+ * (o outro alerta do par tem external_id apontando de volta). Só erp_sku/erp_ean
+ * viram par A×B — 'marketplace' é conflito de anúncio, não duplicata de cadastro.
+ */
+export async function selectDedupPairs(limit = 200): Promise<Array<{ alertId: string; productId: string; otherErpId: string }>> {
+  const rows = await query<{ alert_id: string; product_id: string; external_id: string }>(
+    `SELECT a.id::text AS alert_id, a.product_id::text AS product_id, a.external_id
+     FROM duplicate_alerts a
+     JOIN master_products mp ON mp.id = a.product_id
+     WHERE a.status = 'open'
+       AND a.conflict_type IN ('erp_sku', 'erp_ean')
+       AND a.ai_verdict IS NULL
+       AND mp.archived_at IS NULL
+       AND mp.erp_id < a.external_id
+     ORDER BY a.created_at
+     LIMIT $1`,
+    [limit]
+  );
+  return rows.rows.map((row) => ({ alertId: row.alert_id, productId: row.product_id, otherErpId: row.external_id }));
+}
+
+/** Enfileira os pares de duplicidade pendentes para veredito do Gemini. */
+export async function enqueueDedupScan(): Promise<{ accepted: true; queued: number }> {
+  const pairs = await selectDedupPairs();
+  for (const pair of pairs) {
+    await enqueueJob('dedup', { alertId: pair.alertId }, `ai-dedup-${pair.alertId}`);
+  }
+  return { accepted: true, queued: pairs.length };
+}
+
+/**
+ * Roda detectDuplicate no par do alerta e grava ai_verdict nele e no espelho
+ * (alerta do outro produto que aponta de volta). Nada é arquivado aqui.
+ */
+export async function processDedupJob(
+  alertId: string,
+  service: GeminiEnrichmentService = new GeminiEnrichmentService()
+): Promise<{ verdict: 'same_product' | 'different' | null }> {
+  const alert = await query<{
+    id: string; product_id: string; external_id: string; status: string;
+  }>(
+    `SELECT a.id::text AS id, a.product_id::text AS product_id, a.external_id, a.status
+     FROM duplicate_alerts a
+     JOIN master_products mp ON mp.id = a.product_id
+     WHERE a.id = $1 AND a.status = 'open' AND a.conflict_type IN ('erp_sku','erp_ean')
+       AND mp.archived_at IS NULL`,
+    [alertId]
+  );
+  const row = alert.rows[0];
+  if (!row) return { verdict: null };
+
+  const sides = await query<{ id: string; name: string | null; erp_sku: string | null; brand: string | null }>(
+    `SELECT id::text AS id, name, erp_sku, brand FROM master_products
+     WHERE id = $1 OR erp_id = $2 ORDER BY (id = $1) DESC LIMIT 2`,
+    [row.product_id, row.external_id]
+  );
+  const productA = sides.rows.find((side) => side.id === row.product_id);
+  const productB = sides.rows.find((side) => side.id !== row.product_id);
+  if (!productA || !productB) return { verdict: null };
+
+  const verdict = await service.detectDuplicate(
+    { name: productA.name, sku: productA.erp_sku, brand: productA.brand },
+    { name: productB.name, sku: productB.erp_sku, brand: productB.brand }
+  );
+  const aiVerdict = verdict.duplicate ? 'same_product' : 'different';
+
+  // Grava no alerta canônico e no espelho (o outro produto aponta de volta pelo erp_id de A).
+  await query(
+    `UPDATE duplicate_alerts SET ai_verdict = $2, ai_justification = $3
+     WHERE status = 'open' AND conflict_type IN ('erp_sku','erp_ean')
+       AND ((product_id = $1 AND external_id = $4)
+            OR (product_id = (SELECT id FROM master_products WHERE erp_id = $4 LIMIT 1)
+                AND external_id = (SELECT erp_id FROM master_products WHERE id = $1 LIMIT 1)))`,
+    [row.product_id, aiVerdict, verdict.justification, row.external_id]
+  );
+  return { verdict: aiVerdict };
+}
+
+/** Enfileira os candidatos frágeis do pré-filtro SQL para veredito do Gemini. */
+export async function enqueueFragileScan(): Promise<{ accepted: true; queued: number }> {
+  const candidates = await selectFragileCandidates(500);
+  for (const candidate of candidates) {
+    await enqueueJob('fragile', { productId: candidate.productId }, `ai-fragile-${candidate.productId}`);
+  }
+  return { accepted: true, queued: candidates.length };
 }
 
 /**
@@ -139,12 +244,24 @@ export function startAiEnrichmentWorker(): Worker<AiEnrichJob> {
   worker = new Worker<AiEnrichJob>(
     AI_ENRICHMENT_QUEUE_NAME,
     async (job) => {
-      const result = await processAiEnrichmentJob(job.data.productId);
-      logger.info('ia sugestão processada', {
-        jobId: job.id,
-        productId: job.data.productId,
-        suggested: result.suggested,
-      });
+      if (job.name === 'dedup' && job.data.alertId) {
+        const result = await processDedupJob(job.data.alertId);
+        logger.info('ia dedup processado', { jobId: job.id, alertId: job.data.alertId, verdict: result.verdict });
+        return;
+      }
+      if (job.name === 'fragile' && job.data.productId) {
+        const result = await processFragileJob(job.data.productId);
+        logger.info('ia frágil processado', { jobId: job.id, productId: job.data.productId, verdict: result.verdict });
+        return;
+      }
+      if (job.data.productId) {
+        const result = await processAiEnrichmentJob(job.data.productId);
+        logger.info('ia sugestão processada', {
+          jobId: job.id,
+          productId: job.data.productId,
+          suggested: result.suggested,
+        });
+      }
     },
     {
       connection: redisConnection(),

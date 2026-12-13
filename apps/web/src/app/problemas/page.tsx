@@ -7,11 +7,12 @@ import { API_BASE_URL, apiFetch } from '../../utils/api-client';
 import { BrandLogo } from '../../components/brand-logo';
 import { useCurrentRole } from '../../components/app-shell';
 import { AiApprovalPanel, AiSuggestion } from '../../components/problems/ai-approval-panel';
+import { SaneamentoPanel } from '../../components/problems/saneamento-panel';
 import { ProblemDataGrid } from '../../components/problems/problem-data-grid';
 import { ProblemLogDrawer } from '../../components/problems/problem-log-drawer';
 import { ERP_SYNC_GROUP, ProblemGroup, ProblemSelection, ProblemType } from '../../components/problems/types';
 
-type Filter = ProblemType | 'todos' | 'duplicidades' | 'divergencias' | 'aprovacao-ia';
+type Filter = ProblemType | 'todos' | 'duplicidades' | 'divergencias' | 'aprovacao-ia' | 'saneamento';
 
 interface DivergenceItem {
   id: string;
@@ -90,6 +91,7 @@ const FILTERS: Array<{ type: Filter; label: string }> = [
   { type: 'duplicidades', label: 'Duplicidades' },
   { type: 'divergencias', label: 'Divergências de Canal' },
   { type: 'aprovacao-ia', label: 'Aprovação IA' },
+  { type: 'saneamento', label: 'Saneamento do Catálogo' },
 ];
 
 const SYSTEMIC_THRESHOLD = 100;
@@ -171,6 +173,7 @@ export default function ProblemasPage() {
     if (params.get('filtro') === 'duplicidades') setFilter('duplicidades');
     if (params.get('filtro') === 'divergencias') setFilter('divergencias');
     if (params.get('filtro') === 'aprovacao-ia') setFilter('aprovacao-ia');
+    if (params.get('filtro') === 'saneamento') setFilter('saneamento');
     void load();
   }, [load]);
 
@@ -556,13 +559,17 @@ export default function ProblemasPage() {
             />
           )}
 
-          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && !loading && visible.length === 0 && !error && (
+          {filter === 'saneamento' && (
+            <SaneamentoPanel isAdmin={canSyncErp} onNotice={setNotice} />
+          )}
+
+          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && filter !== 'saneamento' && !loading && visible.length === 0 && !error && (
             <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
               Nenhuma exceção neste filtro.
             </p>
           )}
 
-          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && visible.length > 0 && (
+          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && filter !== 'saneamento' && visible.length > 0 && (
             <ProblemDataGrid
               groups={visible}
               selection={{ groupKeys: selectedGroups, itemIds: selectedItems }}

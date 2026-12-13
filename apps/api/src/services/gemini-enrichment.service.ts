@@ -59,6 +59,11 @@ const duplicateResponseSchema = z.object({
   justificativa: z.string().optional().nullable(),
 });
 
+const fragileResponseSchema = z.object({
+  descartavel: z.boolean().optional().nullable(),
+  justificativa: z.string().optional().nullable(),
+});
+
 export interface NcmSuggestion {
   ncm: string | null;
   justification: string;
@@ -73,6 +78,19 @@ export interface DuplicateProductInput {
   name: string | null;
   sku: string | null;
   brand?: string | null;
+}
+
+export interface FragileVerdict {
+  disposable: boolean;
+  justification: string;
+}
+
+export interface FragileProductInput {
+  name: string | null;
+  sku: string | null;
+  hasPrice: boolean;
+  hasStock: boolean;
+  hasImage: boolean;
 }
 
 const DESCRIPTION_ALLOWED_TAGS = ['p', 'ul', 'ol', 'li', 'strong', 'em', 'b', 'i', 'br', 'h3'];
@@ -153,6 +171,28 @@ export class GeminiEnrichmentService {
     const parsed = parseJson(text, duplicateResponseSchema);
     return {
       duplicate: parsed.duplicado === true,
+      justification: (parsed.justificativa ?? '').trim(),
+    };
+  }
+
+  /**
+   * Score de descarte: o cadastro parece produto real ou teste/erro?
+   * A IA só classifica — arquivar continua decisão do operador.
+   */
+  async classifyFragile(product: FragileProductInput): Promise<FragileVerdict> {
+    const text = await this.resolvedClient().generate(
+      `Analise este cadastro de produto e decida se ele parece um produto real ou um cadastro de teste/erro.\n` +
+        `Nome: "${product.name ?? ''}"\nSKU: "${product.sku ?? ''}"\n` +
+        `Preço cadastrado: ${product.hasPrice ? 'sim' : 'não'}\n` +
+        `Estoque em algum depósito: ${product.hasStock ? 'sim' : 'não'}\n` +
+        `Tem imagem: ${product.hasImage ? 'sim' : 'não'}\n` +
+        `Responda APENAS um JSON: {"descartavel":true|false,"justificativa":"<motivo>"}.\n` +
+        `descartavel=true só quando o cadastro parecer teste, erro ou lixo — nunca por produto real simplesmente sem dados.`,
+      { json: true }
+    );
+    const parsed = parseJson(text, fragileResponseSchema);
+    return {
+      disposable: parsed.descartavel === true,
       justification: (parsed.justificativa ?? '').trim(),
     };
   }
