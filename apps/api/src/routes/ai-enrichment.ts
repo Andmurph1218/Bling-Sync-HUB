@@ -1,0 +1,188 @@
+import { NextFunction, Request, Response, Router } from 'express';
+import { requireRole } from '../auth/middleware.js';
+import { loadConnectors } from '../connectors/load.js';
+import { activeErpConnector } from '../connectors/strategy/factory.js';
+import { query, withTransaction } from '../db/pool.js';
+import { enqueueAiTestBatch } from '../queues/ai-enrichment-worker.js';
+
+export const aiEnrichmentRouter = Router();
+const admin = requireRole('admin');
+const reader = requireRole('admin', 'operator');
+
+const QUOTA_GUARD_MESSAGE = 'Sistema de proteção de cota indisponível, tente novamente em instantes';
+
+function isQuotaGuardError(error: unknown): boolean {
+  return error instanceof Error && error.message === 'bling_rate_limiter_unavailable';
+}
+
+interface SuggestionRow {
+  id: string;
+  product_id: string;
+  erp_id: string;
+  product_name: string | null;
+  product_sku: string | null;
+  suggested_ncm: string | null;
+  ncm_justification: string | null;
+  suggested_description: string | null;
+  model: string;
+  status: string;
+  created_at: string;
+}
+
+async function findSuggestion(id: string): Promise<SuggestionRow | null> {
+  const rows = await query<SuggestionRow>(
+    `SELECT s.id::text AS id, s.product_id::text AS product_id, mp.erp_id,
+            mp.name AS product_name, mp.erp_sku AS product_sku,
+            s.suggested_ncm, s.ncm_justification, s.suggested_description,
+            s.model, s.status, s.created_at
+     FROM ai_enrichment_suggestions s
+     INNER JOIN master_products mp ON mp.id = s.product_id
+     WHERE s.id = $1
+     LIMIT 1`,
+    [id]
+  );
+  return rows.rows[0] ?? null;
+}
+
+/**
+ * Aprova UMA sugestão: PATCH real no Bling via limitador de cota, depois
+ * espelho local + status. Sem transação em volta do HTTP — se o PATCH falhar,
+ * nada foi gravado no Bling e a sugestão continua pendente.
+ */
+async function approveSuggestion(id: string, reviewerId: string | null): Promise<{ id: string; approved: true }> {
+  const suggestion = await findSuggestion(id);
+  if (!suggestion) throw Object.assign(new Error('Sugestão não encontrada.'), { statusCode: 404 });
+  if (suggestion.status !== 'pending') {
+    throw Object.assign(new Error(`A sugestão já está com status '${suggestion.status}'.`), { statusCode: 409 });
+  }
+  if (!suggestion.suggested_ncm && !suggestion.suggested_description?.trim()) {
+    throw Object.assign(new Error('A sugestão não tem conteúdo para gravar.'), { statusCode: 422 });
+  }
+
+  await loadConnectors();
+  const erp = activeErpConnector();
+  if (!erp.updateProductData) {
+    throw Object.assign(new Error('O ERP ativo não aceita escrita de cadastro.'), { statusCode: 501 });
+  }
+  await erp.updateProductData(suggestion.erp_id, {
+    ncm: suggestion.suggested_ncm ?? undefined,
+    description: suggestion.suggested_description ?? undefined,
+  });
+
+  await withTransaction(async (client) => {
+    await client.query(
+      `UPDATE ai_enrichment_suggestions
+       SET status = 'approved', reviewed_at = now(), reviewed_by = $2
+       WHERE id = $1 AND status = 'pending'`,
+      [id, reviewerId]
+    );
+    if (suggestion.suggested_ncm) {
+      await client.query(
+        `UPDATE master_products
+         SET ncm = $2, ncm_status = 'valid', ncm_validated_at = now(), ncm_validated_by = $3, updated_at = now()
+         WHERE id = $1`,
+        [suggestion.product_id, suggestion.suggested_ncm, reviewerId]
+      );
+    }
+    if (suggestion.suggested_description?.trim()) {
+      await client.query(
+        `UPDATE master_products SET description = $2, updated_at = now() WHERE id = $1`,
+        [suggestion.product_id, suggestion.suggested_description]
+      );
+    }
+  });
+  return { id, approved: true };
+}
+
+aiEnrichmentRouter.post('/api/admin/ai/enrich-test-batch', admin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = await enqueueAiTestBatch();
+    res.status(202).json(result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+aiEnrichmentRouter.get('/api/admin/ai/suggestions', reader, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const status = ['pending', 'approved', 'rejected'].includes(String(req.query.status))
+      ? String(req.query.status)
+      : 'pending';
+    const rows = await query<SuggestionRow>(
+      `SELECT s.id::text AS id, s.product_id::text AS product_id, mp.erp_id,
+              mp.name AS product_name, mp.erp_sku AS product_sku,
+              s.suggested_ncm, s.ncm_justification, s.suggested_description,
+              s.model, s.status, s.created_at
+       FROM ai_enrichment_suggestions s
+       INNER JOIN master_products mp ON mp.id = s.product_id
+       WHERE s.status = $1
+       ORDER BY s.created_at ASC
+       LIMIT 200`,
+      [status]
+    );
+    res.status(200).json({ items: rows.rows, status });
+  } catch (error) {
+    next(error);
+  }
+});
+
+aiEnrichmentRouter.post('/api/admin/ai/suggestions/approve-batch', admin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const ids = Array.isArray(req.body?.ids)
+      ? req.body.ids.map((id: unknown) => String(id)).filter((id: string) => id.length > 0).slice(0, 100)
+      : [];
+    if (ids.length === 0) {
+      res.status(400).json({ error: 'ids_required', message: 'Envie ao menos uma sugestão para aprovar.' });
+      return;
+    }
+    const reviewerId = req.user?.id ?? null;
+    const results: Array<{ id: string; approved?: true; error?: string }> = [];
+    for (const id of ids) {
+      try {
+        results.push(await approveSuggestion(id, reviewerId));
+      } catch (error) {
+        results.push({ id, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    res.status(200).json({ results, approved: results.filter((r) => r.approved).length });
+  } catch (error) {
+    next(error);
+  }
+});
+
+aiEnrichmentRouter.post('/api/admin/ai/suggestions/:id/approve', admin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = await approveSuggestion(String(req.params.id), req.user?.id ?? null);
+    res.status(200).json(result);
+  } catch (error) {
+    if (isQuotaGuardError(error)) {
+      res.status(503).json({ error: 'quota_guard_unavailable', message: QUOTA_GUARD_MESSAGE });
+      return;
+    }
+    const statusCode = (error as { statusCode?: number }).statusCode;
+    if (statusCode) {
+      res.status(statusCode).json({ error: 'suggestion_error', message: (error as Error).message });
+      return;
+    }
+    next(error);
+  }
+});
+
+aiEnrichmentRouter.post('/api/admin/ai/suggestions/:id/reject', admin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const updated = await query<{ id: string }>(
+      `UPDATE ai_enrichment_suggestions
+       SET status = 'rejected', reviewed_at = now(), reviewed_by = $2
+       WHERE id = $1 AND status = 'pending'
+       RETURNING id::text AS id`,
+      [String(req.params.id), req.user?.id ?? null]
+    );
+    if (!updated.rows[0]) {
+      res.status(404).json({ error: 'not_found', message: 'Sugestão pendente não encontrada.' });
+      return;
+    }
+    res.status(200).json({ id: updated.rows[0].id, rejected: true });
+  } catch (error) {
+    next(error);
+  }
+});

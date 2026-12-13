@@ -2,15 +2,16 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { AlertTriangle, Archive, Download, RefreshCw, RotateCw } from 'lucide-react';
+import { AlertTriangle, Archive, Download, RefreshCw, RotateCw, Sparkles } from 'lucide-react';
 import { API_BASE_URL, apiFetch } from '../../utils/api-client';
 import { BrandLogo } from '../../components/brand-logo';
 import { useCurrentRole } from '../../components/app-shell';
+import { AiApprovalPanel, AiSuggestion } from '../../components/problems/ai-approval-panel';
 import { ProblemDataGrid } from '../../components/problems/problem-data-grid';
 import { ProblemLogDrawer } from '../../components/problems/problem-log-drawer';
 import { ERP_SYNC_GROUP, ProblemGroup, ProblemSelection, ProblemType } from '../../components/problems/types';
 
-type Filter = ProblemType | 'todos' | 'duplicidades' | 'divergencias';
+type Filter = ProblemType | 'todos' | 'duplicidades' | 'divergencias' | 'aprovacao-ia';
 
 interface DivergenceItem {
   id: string;
@@ -88,6 +89,7 @@ const FILTERS: Array<{ type: Filter; label: string }> = [
   { type: 'cadastro', label: 'Problemas de Cadastro' },
   { type: 'duplicidades', label: 'Duplicidades' },
   { type: 'divergencias', label: 'Divergências de Canal' },
+  { type: 'aprovacao-ia', label: 'Aprovação IA' },
 ];
 
 const SYSTEMIC_THRESHOLD = 100;
@@ -119,6 +121,8 @@ export default function ProblemasPage() {
   const [deadLetters, setDeadLetters] = useState<DeadLetter[]>([]);
   const [queues, setQueues] = useState<QueueObservability | null>(null);
   const [replayingId, setReplayingId] = useState<string | null>(null);
+  const [aiPending, setAiPending] = useState<AiSuggestion[]>([]);
+  const [aiBusy, setAiBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -150,6 +154,11 @@ export default function ProblemasPage() {
     } catch {
       setQueues(null);
     }
+    try {
+      setAiPending((await apiFetch<{ items: AiSuggestion[] }>('/api/admin/ai/suggestions?status=pending')).items);
+    } catch {
+      setAiPending([]);
+    }
     setError(panelFailed || duplicatesFailed || divergencesFailed ? 'Não foi possível ler as exceções do HUB.' : null);
     setLoading(false);
   }, []);
@@ -161,6 +170,7 @@ export default function ProblemasPage() {
     if (sku || file) setImportFilter({ sku: sku ?? '', file: file ?? '' });
     if (params.get('filtro') === 'duplicidades') setFilter('duplicidades');
     if (params.get('filtro') === 'divergencias') setFilter('divergencias');
+    if (params.get('filtro') === 'aprovacao-ia') setFilter('aprovacao-ia');
     void load();
   }, [load]);
 
@@ -301,6 +311,20 @@ export default function ProblemasPage() {
     }
   };
 
+  const startAiBatch = async () => {
+    setAiBusy(true);
+    setNotice(null);
+    try {
+      const result = await apiFetch<{ accepted: true; queued: number }>('/api/admin/ai/enrich-test-batch', { method: 'POST' });
+      setNotice(`${result.queued.toLocaleString('pt-BR')} produtos enviados para a IA.`);
+      setFilter('aprovacao-ia');
+    } catch {
+      setNotice('Não foi possível enviar o lote para a IA.');
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
   const batchDone = batch?.status === 'done' || batch?.status === 'failed';
 
   return (
@@ -312,14 +336,27 @@ export default function ProblemasPage() {
             Erros iguais viram uma linha só. Expanda para ver os SKUs, reprocesse em lote ou corrija na origem.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 self-start rounded-lg border border-border-color bg-bg-surface px-3 py-2 text-xs font-semibold text-text-primary lg:self-auto"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Atualizar
-        </button>
+        <div className="flex items-center gap-2 self-start lg:self-auto">
+          {canSyncErp && (
+            <button
+              type="button"
+              onClick={() => void startAiBatch()}
+              disabled={aiBusy}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+            >
+              <Sparkles className={`h-3.5 w-3.5 ${aiBusy ? 'animate-pulse' : ''}`} />
+              Enriquecer com IA (Lote Teste)
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border-color bg-bg-surface px-3 py-2 text-xs font-semibold text-text-primary"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Atualizar
+          </button>
+        </div>
       </header>
 
       {importFilter && (
@@ -404,7 +441,9 @@ export default function ProblemasPage() {
                 ? duplicates.length
                 : item.type === 'divergencias'
                   ? divergences.length
-                  : (panel?.counts[item.type] ?? 0);
+                  : item.type === 'aprovacao-ia'
+                    ? aiPending.length
+                    : (panel?.counts[item.type] ?? 0);
               const active = filter === item.type;
               return (
                 <li key={item.type}>
@@ -509,13 +548,21 @@ export default function ProblemasPage() {
             </div>
           )}
 
-          {filter !== 'duplicidades' && filter !== 'divergencias' && !loading && visible.length === 0 && !error && (
+          {filter === 'aprovacao-ia' && (
+            <AiApprovalPanel
+              canWrite={canSyncErp}
+              onChanged={setAiPending}
+              onNotice={setNotice}
+            />
+          )}
+
+          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && !loading && visible.length === 0 && !error && (
             <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
               Nenhuma exceção neste filtro.
             </p>
           )}
 
-          {filter !== 'duplicidades' && filter !== 'divergencias' && visible.length > 0 && (
+          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && visible.length > 0 && (
             <ProblemDataGrid
               groups={visible}
               selection={{ groupKeys: selectedGroups, itemIds: selectedItems }}

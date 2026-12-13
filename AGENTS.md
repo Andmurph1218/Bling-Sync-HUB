@@ -24,3 +24,6 @@ Run from the repository root:
 - `npm run build --workspace=@bling-sync/web`
 
 UI tests start isolated services on ports 3100 and 3101 and use mocked API responses. Do not run the Next.js build concurrently with these tests because both use `apps/web/.next`.
+- AI enrichment (`ai-enrichment-queue`) only writes `ai_enrichment_suggestions` rows with status `pending`. Nothing reaches the ERP without an operator clicking "Aprovar"; approval calls `ErpConnector.updateProductData` (PATCH /produtos/{id}) through the same `bling:rate_limit` Redis slot as reads — `bling_rate_limiter_unavailable` surfaces as 503 to the operator.
+- The Gemini client is injected in tests (`GeminiTextClient`); the real `@google/genai` SDK is ESM and must be loaded via dynamic `import()` since the API is CommonJS. Model comes from `GEMINI_MODEL` (default `gemini-2.5-flash`). `detectDuplicate` exists but is not wired to a queue yet (Fase 2).
+- Suggested descriptions are sanitized with `sanitize-html` before storage; the UI may render them with `dangerouslySetInnerHTML` only because sanitization happens at write time.

@@ -43,6 +43,13 @@ export interface BlingStoreCategory {
   codigo: string;
 }
 
+/** Campos neutros que o HUB pode gravar no cadastro do ERP. */
+export interface ErpProductUpdateInput {
+  title?: string;
+  description?: string;
+  ncm?: string;
+}
+
 export interface BlingCatalogReader {
   categoryPage?(page: number, pageSize: number): Promise<BlingStoreCategory[]>;
   list(page: number, pageSize: number): Promise<ErpCatalogPage>;
@@ -50,6 +57,7 @@ export interface BlingCatalogReader {
   stock(externalIds: string[]): Promise<ErpStockBalance[]>;
   children(parentId: string): Promise<string[]>;
   create(input: CreateProductDTO): Promise<{ erp_id: string; stockWarning: string | null }>;
+  update?(externalId: string, data: ErpProductUpdateInput): Promise<void>;
 }
 
 let productWriterForTests: Pick<BlingCatalogReader, 'create'> | null = null;
@@ -189,7 +197,7 @@ function blingError(path: string, status: number, data: unknown): Error {
 }
 
 function httpsSend(
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PATCH',
   url: string,
   token: string,
   body?: unknown
@@ -323,7 +331,7 @@ export interface RunBlingCallOptions {
  * POST com timeout ou 5xx não repete: o Bling pode ter gravado o produto.
  */
 export async function runBlingCall<T>(
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PATCH',
   send: () => Promise<{ status: number; data: T; headers?: Record<string, string | undefined> }>,
   wait: (ms: number) => Promise<void> = sleep,
   options?: RunBlingCallOptions
@@ -339,7 +347,7 @@ export async function runBlingCall<T>(
       lastStatus = res.status;
       lastData = res.data;
       lastError = null;
-      const delay = method === 'POST' && res.status !== 429
+      const delay = method !== 'GET' && res.status !== 429
         ? null
         : blingRetryDelayMs(attempt, res.status, res.headers, Date.now(), options?.random);
       if (res.status === 429 && delay !== null && options?.onRateLimit) {
@@ -349,9 +357,9 @@ export async function runBlingCall<T>(
       await wait(delay);
     } catch (error) {
       if (error instanceof ErpDailyQuotaPausedError || (error instanceof Error && error.message === 'bling_rate_limiter_unavailable')) throw error;
-      if (method === 'POST' && isBlingTimeout(error)) throw new BlingPostTimeoutError();
+      if (method !== 'GET' && isBlingTimeout(error)) throw new BlingPostTimeoutError();
       lastError = error;
-      if (method === 'POST' || attempt === lastAttemptIndex) break;
+      if (method !== 'GET' || attempt === lastAttemptIndex) break;
       const errDelay = options?.random
         ? blingJitteredBackoffMs(attempt, options.random)
         : blingBackoffMs(attempt);
@@ -366,7 +374,7 @@ export async function runBlingCall<T>(
 export class LiveBlingCatalogReader implements BlingCatalogReader {
   private readonly tokens = new OAuthTokenManager();
 
-  protected async call<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data: T }> {
+  protected async call<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<{ status: number; data: T }> {
     let renewedAfter401 = false;
     return runBlingCall(
       method,
@@ -533,6 +541,21 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
       throw new ErpRejectedError('O ERP não devolveu o ID do produto.');
     }
     return { erp_id: identity.erpId, stockWarning: null };
+  }
+
+  /**
+   * Primeira escrita do HUB no ERP: PATCH parcial em /produtos/{id}.
+   * Passa pela mesma cota global (`bling:rate_limit`) das leituras — se o Redis
+   * cair, `call` propaga 'bling_rate_limiter_unavailable' e nada é enviado.
+   */
+  async update(externalId: string, data: ErpProductUpdateInput): Promise<void> {
+    const body: Record<string, unknown> = {};
+    if (data.title?.trim()) body.nome = data.title.trim();
+    if (data.description?.trim()) body.descricao = data.description;
+    if (data.ncm?.trim()) body.tributacao = { ncm: data.ncm.replace(/\D/g, '').slice(0, 8) };
+    const path = `/produtos/${encodeURIComponent(externalId)}`;
+    const res = await this.call<unknown>('PATCH', path, body);
+    if (res.status >= 400) throw new ErpRejectedError(blingRejectionMessage(res.data, res.status));
   }
 }
 
@@ -701,6 +724,13 @@ export class BlingErpConnector implements ErpConnector {
 
   async pullCatalogProduct(externalId: string): Promise<unknown | null> {
     return this.reader.pull(externalId);
+  }
+
+  /** Escrita parcial no cadastro do ERP. Sem campos úteis, não gasta cota. */
+  async updateProductData(erpId: string, data: ErpProductUpdateInput): Promise<void> {
+    if (!this.reader.update) throw new ErpRejectedError('Este conector de ERP não aceita escrita de cadastro.');
+    if (!data.title?.trim() && !data.description?.trim() && !data.ncm?.trim()) return;
+    await this.reader.update(erpId, data);
   }
 
   async readCommerce(externalId: string, needs = { price: true, stock: true }): Promise<ErpCommerceSnapshot | null> {

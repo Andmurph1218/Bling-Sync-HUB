@@ -9,6 +9,7 @@ import { startBatchWorker } from './catalog/batch-jobs.js';
 import { startImportWorker } from './catalog/import-jobs.js';
 import { startStuckPublishDetector } from './queues/stuck-publish.js';
 import { startDuplicateDetector } from './services/duplicate-detector.service.js';
+import { startAiEnrichmentWorker } from './queues/ai-enrichment-worker.js';
 
 const app = createApp();
 const host = process.env.HOST ?? '0.0.0.0';
@@ -21,6 +22,7 @@ if (process.env.VITEST !== 'true') {
   startStuckPublishDetector();
   startBatchWorker();
   startImportWorker();
+  startAiEnrichmentWorker();
 }
 
 app.listen(env.PORT, host, () => {

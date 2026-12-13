@@ -56,6 +56,18 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
     else if (path === '/api/integrations/channels') data = { catalogMode: { badge: 'Shadow' }, channels: [], warehouses: [] };
     else if (path === '/api/admin/enrich-catalog') data = { started: true };
     else if (path === '/api/admin/category-mappings') data = categoryAudit;
+    else if (path === '/api/admin/ai/suggestions') data = {
+      status: 'pending',
+      items: [{
+        id: 's1', product_id: 'p1', erp_id: '99001', product_name: 'Protetor de Surtos', product_sku: 'AI-1',
+        suggested_ncm: '85362000', ncm_justification: 'Protetor contra surtos elétricos',
+        suggested_description: '<p>Descrição gerada</p>', model: 'gemini-2.5-flash',
+        status: 'pending', created_at: '2026-12-13T10:00:00Z',
+      }],
+    };
+    else if (path === '/api/admin/ai/enrich-test-batch') data = { accepted: true, queued: 50 };
+    else if (path === '/api/admin/ai/suggestions/s1/approve') data = { id: 's1', approved: true };
+    else if (path === '/api/admin/ai/suggestions/s1/reject') data = { id: 's1', rejected: true };
     else if (path === '/api/admin/sync-category-mappings') data = { provider: 'bling', mappings: 2 };
     else if (path.startsWith('/api/') || path.startsWith('/auth/')) return route.fulfill({ status: 503, json: { message: 'Indisponível no teste' } });
     else return route.continue();
@@ -402,4 +414,23 @@ test('catálogo filtros: links legados de completude continuam filtráveis e lim
   await page.getByRole('button', { name: 'Limpar filtros', exact: true }).click();
   await expect(page.getByRole('button', { name: /^Remover filtro/ })).toHaveCount(0);
   await expect(page).not.toHaveURL(/sku=/);
+});
+
+test('problemas: lote de IA envia 50 produtos e painel aprova e rejeita sugestões', async ({ page }) => {
+  await fixtures(page, 'light');
+  await page.goto(`${base}/problemas`);
+
+  const enqueue = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/ai/enrich-test-batch' && req.method() === 'POST');
+  await page.getByRole('button', { name: 'Enriquecer com IA (Lote Teste)', exact: true }).click();
+  await enqueue;
+  await expect(page.getByRole('status').filter({ hasText: '50 produtos enviados para a IA' })).toBeVisible();
+
+  await expect(page.getByText('NCM sugerido:')).toBeVisible();
+  await expect(page.getByText('85362000')).toBeVisible();
+  await expect(page.getByText('Protetor contra surtos elétricos')).toBeVisible();
+
+  const approve = page.waitForRequest((req) => req.url().includes('/api/admin/ai/suggestions/s1/approve') && req.method() === 'POST');
+  await page.getByRole('button', { name: 'Aprovar', exact: true }).click();
+  await approve;
+  await expect(page.getByRole('status').filter({ hasText: 'gravada no Bling' })).toBeVisible();
 });

@@ -9,6 +9,7 @@ import { catalogRouter } from './routes/catalog.js';
 import { oauthRouter } from './routes/oauth.js';
 import { integrationsRouter } from './routes/integrations.js';
 import { adminSyncRouter } from './routes/admin-sync.js';
+import { aiEnrichmentRouter } from './routes/ai-enrichment.js';
 import { publishQueueRouter } from './routes/publish-queue.js';
 import { appCredentialsRouter } from './routes/app-credentials.js';
 import { matchingRouter } from './routes/matching.js';
@@ -48,6 +49,7 @@ export function createApp(): Express {
   app.use(oauthRouter);
   app.use(integrationsRouter);
   app.use(adminSyncRouter);
+  app.use(aiEnrichmentRouter);
   app.use(publishQueueRouter);
   app.use(appCredentialsRouter);
   app.use(matchingRouter);

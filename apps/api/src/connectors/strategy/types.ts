@@ -135,6 +135,8 @@ export interface ErpConnector {
   pullStockBalances?(externalIds: string[]): Promise<ErpStockBalance[]>;
   listChildIds?(parentId: string): Promise<string[]>;
   createProduct(productData: CreateProductDTO): Promise<{ erp_id: string; stockWarning: string | null }>;
+  /** Escrita parcial no cadastro do ERP (título, descrição, NCM). Passa pelo limitador de cota. */
+  updateProductData?(erpId: string, data: { title?: string; description?: string; ncm?: string }): Promise<void>;
   recordUrl?(erpId: string): string;
 }
 

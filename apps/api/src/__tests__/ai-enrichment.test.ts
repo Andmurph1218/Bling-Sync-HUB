@@ -1,0 +1,357 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  BlingErpConnector,
+  BlingPostTimeoutError,
+  LiveBlingCatalogReader,
+  runBlingCall,
+} from '../connectors/bling/bling-erp.js';
+import { ErpRejectedError } from '../connectors/strategy/types.js';
+import { GeminiEnrichmentService, geminiNotConfiguredMessage } from '../services/gemini-enrichment.service.js';
+
+class ScriptedReader extends LiveBlingCatalogReader {
+  readonly calls: Array<{ method: string; path: string; body?: unknown }> = [];
+
+  constructor(
+    private readonly respond: (method: string, path: string, body?: unknown) => { status: number; data: unknown }
+  ) {
+    super();
+  }
+
+  protected override async call<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<{ status: number; data: T }> {
+    this.calls.push({ method, path, body });
+    return this.respond(method, path, body) as { status: number; data: T };
+  }
+}
+
+describe('updateProductData — primeira escrita do HUB no ERP', () => {
+  it('envia PATCH /produtos/{id} mapeando campos neutros para o payload do Bling', async () => {
+    const reader = new ScriptedReader(() => ({ status: 200, data: { data: { id: 77 } } }));
+    const connector = new BlingErpConnector(reader);
+    await connector.updateProductData('77', {
+      title: 'Nome melhor',
+      description: '<p>Desc</p>',
+      ncm: '85362000',
+    });
+    expect(reader.calls).toEqual([{
+      method: 'PATCH',
+      path: '/produtos/77',
+      body: { nome: 'Nome melhor', descricao: '<p>Desc</p>', tributacao: { ncm: '85362000' } },
+    }]);
+  });
+
+  it('omite do PATCH os campos não informados', async () => {
+    const reader = new ScriptedReader(() => ({ status: 200, data: {} }));
+    const connector = new BlingErpConnector(reader);
+    await connector.updateProductData('77', { ncm: '85362000' });
+    expect(reader.calls[0].body).toEqual({ tributacao: { ncm: '85362000' } });
+  });
+
+  it('não chama o Bling quando não há nada para gravar', async () => {
+    const reader = new ScriptedReader(() => ({ status: 200, data: {} }));
+    const connector = new BlingErpConnector(reader);
+    await connector.updateProductData('77', {});
+    expect(reader.calls).toHaveLength(0);
+  });
+
+  it('não repete PATCH após 5xx — o Bling pode ter gravado', async () => {
+    const reader = new ScriptedReader(() => ({ status: 500, data: {} }));
+    const connector = new BlingErpConnector(reader);
+    await expect(connector.updateProductData('77', { title: 'X' })).rejects.toBeInstanceOf(ErpRejectedError);
+    expect(reader.calls).toHaveLength(1);
+  });
+
+  it('PATCH com timeout vira BlingPostTimeoutError sem nova tentativa', async () => {
+    let calls = 0;
+    await expect(runBlingCall('PATCH', async () => {
+      calls += 1;
+      throw new Error('bling_timeout');
+    }, async () => undefined)).rejects.toBeInstanceOf(BlingPostTimeoutError);
+    expect(calls).toBe(1);
+  });
+});
+
+interface FakeGeminiClient {
+  generate(prompt: string): Promise<string>;
+}
+
+function serviceWithText(text: string) {
+  const client: FakeGeminiClient = { generate: async () => text };
+  return { service: new GeminiEnrichmentService(client as never), client };
+}
+
+describe('GeminiEnrichmentService', () => {
+  it('explica a falta de chave em vez de chamar a API', async () => {
+    const service = new GeminiEnrichmentService(null, '');
+    await expect(service.suggestNcm('Produto', null)).rejects.toThrow(geminiNotConfiguredMessage());
+  });
+
+  it('extrai NCM de 8 dígitos e justificativa da resposta JSON', async () => {
+    const { service } = serviceWithText('{"ncm":"8536.20.00","justificativa":"Disjuntor/protetor de surtos"}');
+    await expect(service.suggestNcm('Protetor de surtos', 'DPS 150V')).resolves.toEqual({
+      ncm: '85362000',
+      justification: 'Disjuntor/protetor de surtos',
+    });
+  });
+
+  it('descarta NCM fora do formato sem inventar dígitos', async () => {
+    const { service } = serviceWithText('{"ncm":"123","justificativa":"incerto"}');
+    await expect(service.suggestNcm('Produto ambíguo', null)).resolves.toEqual({
+      ncm: null,
+      justification: 'incerto',
+    });
+  });
+
+  it('sanitiza a descrição HTML mantendo só tags seguras', async () => {
+    const { service } = serviceWithText(
+      '<p>Ok</p><script>alert(1)</script><ul><li>Item</li></ul><a href="javascript:x">link</a>'
+    );
+    const html = await service.generateRichDescription('Protetor', 'Intelli', 'Elétrica');
+    expect(html).toContain('<p>Ok</p>');
+    expect(html).toContain('<li>Item</li>');
+    expect(html).not.toContain('script');
+    expect(html).not.toContain('javascript:');
+    expect(html).not.toContain('<a ');
+  });
+
+  it('detectDuplicate devolve veredito booleano com justificativa', async () => {
+    const { service } = serviceWithText('{"duplicado":true,"justificativa":"mesmo modelo e voltagem"}');
+    await expect(
+      service.detectDuplicate(
+        { name: 'Protetor ATL-389 150V', sku: 'ATL-389', brand: 'Intelli' },
+        { name: 'Protetor Contra Surtos MPD-P2 150V', sku: 'ATL-389B', brand: 'Intelli' }
+      )
+    ).resolves.toEqual({ duplicate: true, justification: 'mesmo modelo e voltagem' });
+  });
+
+  it('resposta fora de JSON vira erro tratável pelo worker', async () => {
+    const { service } = serviceWithText('não é json');
+    await expect(service.suggestNcm('Produto', null)).rejects.toThrow('gemini_invalid_response');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fila + rotas com pg-mem
+// ---------------------------------------------------------------------------
+import crypto from 'node:crypto';
+import request from 'supertest';
+import { DataType, newDb } from 'pg-mem';
+import { createApp } from '../app.js';
+import { createUser } from '../auth/service.js';
+import { loadConnectors } from '../connectors/load.js';
+import { registerErpConnector } from '../connectors/strategy/factory.js';
+import { ErpConnector } from '../connectors/strategy/types.js';
+import { DbPoolLike, query, setPool } from '../db/pool.js';
+import { runAllMigrationsUp } from '../db/migrator.js';
+import { setRedis } from '../lib/redis.js';
+import {
+  processAiEnrichmentJob,
+  selectAiEnrichmentCandidates,
+  setAiEnrichmentEnqueueForTests,
+} from '../queues/ai-enrichment-worker.js';
+
+const app = createApp();
+
+async function insertProduct(fields: {
+  erpId: string; sku: string; name?: string | null; description?: string | null;
+  ncm?: string | null; brand?: string | null; category?: string | null;
+  archived?: boolean; status?: string;
+}): Promise<string> {
+  const row = await query<{ id: string }>(
+    `INSERT INTO master_products (
+       erp_id, erp_sku, name, description, ncm, brand, category,
+       bling_tipo, product_format, archived_at, catalog_status
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,'P','S',$8,$9)
+     RETURNING id::text AS id`,
+    [
+      fields.erpId, fields.sku, fields.name ?? 'Produto', fields.description ?? null,
+      fields.ncm ?? null, fields.brand ?? null, fields.category ?? null,
+      fields.archived ? new Date().toISOString() : null, fields.status ?? 'active',
+    ]
+  );
+  return row.rows[0].id;
+}
+
+describe('fila e rotas de enriquecimento por IA', () => {
+  let pool: DbPoolLike;
+  const cookies = new Map<string, string>();
+  const previousErp = process.env.ACTIVE_ERP;
+  const erpCalls: Array<{ erpId: string; data: unknown }> = [];
+  let erpError: Error | null = null;
+
+  const fakeService = {
+    suggestNcm: async () => ({ ncm: '85362000', justification: 'Protetor de surtos' }),
+    generateRichDescription: async () => '<p>Descrição rica</p>',
+    detectDuplicate: async () => ({ duplicate: false, justification: '' }),
+  };
+
+  beforeAll(async () => {
+    const mem = newDb();
+    mem.public.registerFunction({ name: 'gen_random_uuid', returns: DataType.uuid, impure: true, implementation: () => crypto.randomUUID() });
+    mem.public.registerFunction({ name: 'trim', args: [DataType.text], returns: DataType.text, implementation: (v: string) => v?.trim() ?? '' });
+    mem.public.registerFunction({ name: 'length', args: [DataType.text], returns: DataType.integer, implementation: (v: string) => v?.length ?? 0 });
+    const pg = mem.adapters.createPg();
+    pool = new pg.Pool() as unknown as DbPoolLike;
+    setPool(pool);
+    setRedis({ ping: async () => 'PONG', quit: async () => 'OK' });
+    await runAllMigrationsUp({ stripPartitionClauseForMemDb: true });
+    await loadConnectors();
+    process.env.ACTIVE_ERP = 'test-ai-erp';
+    registerErpConnector('test-ai-erp', () => ({
+      id: 'test-ai-erp',
+      updateProductData: async (erpId: string, data: { title?: string; description?: string; ncm?: string }) => {
+        if (erpError) throw erpError;
+        erpCalls.push({ erpId, data });
+      },
+    } as unknown as ErpConnector));
+    for (const role of ['admin', 'operator'] as const) {
+      const email = `ai-${role}@test.local`;
+      await createUser({ email, name: role, password: 'Test-ai!2026', roles: [role], mustChangePassword: false });
+      const login = await request(app).post('/auth/login').send({ email, password: 'Test-ai!2026' });
+      const header = login.headers['set-cookie'];
+      cookies.set(role, (Array.isArray(header) ? header[0] : header) ?? '');
+    }
+  });
+
+  afterAll(async () => {
+    setAiEnrichmentEnqueueForTests(null);
+    if (previousErp === undefined) delete process.env.ACTIVE_ERP; else process.env.ACTIVE_ERP = previousErp;
+    if (pool) await pool.end();
+    setPool(null);
+  });
+
+  it('seleciona produtos sem NCM ou sem descrição, ignorando completos/arquivados e pendências', async () => {
+    await insertProduct({ erpId: '900', sku: 'CMP-1', name: 'Completo', ncm: '12345678', description: '<p>x</p>' });
+    const missing = await insertProduct({ erpId: '901', sku: 'MIS-1', name: 'Sem dados' });
+    await insertProduct({ erpId: '902', sku: 'ARQ-1', archived: true });
+    await insertProduct({ erpId: '903', sku: 'INA-1', status: 'inactive' });
+    const withPending = await insertProduct({ erpId: '904', sku: 'PEN-1' });
+    await query(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_ncm, status) VALUES ($1, '12345678', 'pending')`,
+      [withPending]
+    );
+
+    const ids = await selectAiEnrichmentCandidates(50);
+    expect(ids).toContain(missing);
+    expect(ids).not.toContain(withPending);
+    expect(ids).toHaveLength(1);
+  });
+
+  it('o worker gera sugestão pendente só para os campos que faltam', async () => {
+    const productId = await insertProduct({ erpId: '910', sku: 'JOB-1', name: 'Protetor' });
+    const result = await processAiEnrichmentJob(productId, fakeService as never);
+    expect(result.suggested).toBe(true);
+    const rows = await query<{ suggested_ncm: string; suggested_description: string; status: string }>(
+      `SELECT suggested_ncm, suggested_description, status FROM ai_enrichment_suggestions WHERE product_id = $1`,
+      [productId]
+    );
+    expect(rows.rows[0]).toMatchObject({
+      suggested_ncm: '85362000',
+      suggested_description: '<p>Descrição rica</p>',
+      status: 'pending',
+    });
+    // Segunda execução não duplica a sugestão pendente.
+    const again = await processAiEnrichmentJob(productId, fakeService as never);
+    expect(again.suggested).toBe(false);
+    expect(again.suggestionId).toBe(result.suggestionId);
+  });
+
+  it('produto completo não gera sugestão nem chama a IA', async () => {
+    const productId = await insertProduct({ erpId: '911', sku: 'JOB-2', ncm: '12345678', description: '<p>ok</p>' });
+    let called = 0;
+    const spy = { ...fakeService, suggestNcm: async () => { called += 1; return { ncm: '1', justification: '' }; } };
+    const result = await processAiEnrichmentJob(productId, spy as never);
+    expect(result.suggested).toBe(false);
+    expect(called).toBe(0);
+  });
+
+  it('rota de lote enfileira os candidatos e exige admin', async () => {
+    expect((await request(app).post('/api/admin/ai/enrich-test-batch')).status).toBe(401);
+    expect((await request(app).post('/api/admin/ai/enrich-test-batch').set('Cookie', cookies.get('operator')!)).status).toBe(403);
+
+    const enqueued: string[] = [];
+    setAiEnrichmentEnqueueForTests(async (id) => { enqueued.push(id); });
+    const res = await request(app).post('/api/admin/ai/enrich-test-batch').set('Cookie', cookies.get('admin')!);
+    expect(res.status).toBe(202);
+    expect(res.body.queued).toBe(enqueued.length);
+    expect(enqueued.length).toBeGreaterThan(0);
+  });
+
+  it('aprovar grava no ERP via conector e espelha no cadastro local', async () => {
+    const productId = await insertProduct({ erpId: '920', sku: 'APR-1', name: 'Aprovar' });
+    const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);
+
+    const before = erpCalls.length;
+    const res = await request(app)
+      .post(`/api/admin/ai/suggestions/${suggestionId}/approve`)
+      .set('Cookie', cookies.get('admin')!);
+    expect(res.status).toBe(200);
+    expect(erpCalls.length).toBe(before + 1);
+    expect(erpCalls[erpCalls.length - 1]).toEqual({
+      erpId: '920',
+      data: { ncm: '85362000', description: '<p>Descrição rica</p>' },
+    });
+
+    const mirror = await query<{ ncm: string; ncm_status: string; description: string; status: string }>(
+      `SELECT mp.ncm, mp.ncm_status, mp.description, s.status
+       FROM master_products mp, ai_enrichment_suggestions s
+       WHERE mp.id = $1 AND s.id = $2`,
+      [productId, suggestionId]
+    );
+    expect(mirror.rows[0]).toMatchObject({
+      ncm: '85362000',
+      ncm_status: 'valid',
+      description: '<p>Descrição rica</p>',
+      status: 'approved',
+    });
+  });
+
+  it('Redis indisponível na aprovação devolve 503 amigável e mantém pendente', async () => {
+    const productId = await insertProduct({ erpId: '921', sku: 'APR-2', name: 'Cota' });
+    const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);
+    erpError = new Error('bling_rate_limiter_unavailable');
+    try {
+      const res = await request(app)
+        .post(`/api/admin/ai/suggestions/${suggestionId}/approve`)
+        .set('Cookie', cookies.get('admin')!);
+      expect(res.status).toBe(503);
+      expect(res.body.message).toContain('proteção de cota');
+    } finally {
+      erpError = null;
+    }
+    const status = await query<{ status: string }>(
+      `SELECT status FROM ai_enrichment_suggestions WHERE id = $1`, [suggestionId]
+    );
+    expect(status.rows[0].status).toBe('pending');
+  });
+
+  it('rejeitar só muda o status e nunca chama o ERP', async () => {
+    const productId = await insertProduct({ erpId: '922', sku: 'REJ-1', name: 'Rejeitar' });
+    const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);
+    const before = erpCalls.length;
+    const res = await request(app)
+      .post(`/api/admin/ai/suggestions/${suggestionId}/reject`)
+      .set('Cookie', cookies.get('admin')!);
+    expect(res.status).toBe(200);
+    expect(erpCalls.length).toBe(before);
+    const status = await query<{ status: string }>(
+      `SELECT status FROM ai_enrichment_suggestions WHERE id = $1`, [suggestionId]
+    );
+    expect(status.rows[0].status).toBe('rejected');
+  });
+
+  it('aprovação em lote devolve resultado por item', async () => {
+    const ids: string[] = [];
+    for (const [suffix, erpId] of [['A', '930'], ['B', '931']] as const) {
+      const productId = await insertProduct({ erpId, sku: `BAT-${suffix}` });
+      const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);
+      ids.push(suggestionId!);
+    }
+    const res = await request(app)
+      .post('/api/admin/ai/suggestions/approve-batch')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ ids });
+    expect(res.status).toBe(200);
+    expect(res.body.approved).toBe(2);
+    expect(res.body.results).toHaveLength(2);
+  });
+});
