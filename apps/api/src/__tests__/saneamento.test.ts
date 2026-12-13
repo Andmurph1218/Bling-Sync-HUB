@@ -422,6 +422,37 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     }
   });
 
+  it('enrich-batch-catalog enfileira só quem falta NCM ou descrição (ignora completos e arquivados)', async () => {
+    const collected: string[] = [];
+    setAiEnrichmentEnqueueForTests(async (productId) => { collected.push(productId); });
+    try {
+      const missing = await insertProduct({ erpId: '001', sku: 'MISS-1', name: 'Produto sem ncm' });
+      const full = await insertProduct({ erpId: '002', sku: 'FULL-1', name: 'Produto completo' });
+      await query(`UPDATE master_products SET ncm = '12345678', description = 'Descrição completa' WHERE id = $1`, [full]);
+      const archived = await insertProduct({ erpId: '003', sku: 'ARC-1', name: 'Arquivado', archived: true });
+
+      const res = await request(app)
+        .post('/api/admin/ai/enrich-batch-catalog')
+        .set('Cookie', cookies.get('admin')!)
+        .send({});
+      expect(res.status).toBe(202);
+      expect(collected).toContain(missing);
+      expect(collected).not.toContain(full);
+      expect(collected).not.toContain(archived);
+    } finally {
+      setAiEnrichmentEnqueueForTests(null);
+    }
+  });
+
+  it('queue-health responde com contadores da fila e sugestões pendentes', async () => {
+    const res = await request(app).get('/api/admin/ai/queue-health').set('Cookie', cookies.get('admin')!);
+    expect(res.status).toBe(200);
+    expect(res.body.queue).toBe('ai-enrichment-queue');
+    expect(res.body.pendingSuggestions).toHaveProperty('total');
+    expect(res.body.pendingSuggestions).toHaveProperty('with_ncm');
+    expect(Array.isArray(res.body.deadLetters)).toBe(true);
+  }, 15_000);
+
   it('GET saneamento lista pares com veredito e frágeis pendentes', async () => {
     const res = await request(app).get('/api/admin/ai/saneamento').set('Cookie', cookies.get('admin')!);
     expect(res.status).toBe(200);

@@ -4,7 +4,7 @@ import { requireRole } from '../auth/middleware.js';
 import { loadConnectors } from '../connectors/load.js';
 import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
-import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch } from '../queues/ai-enrichment-worker.js';
+import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch, getAiQueue } from '../queues/ai-enrichment-worker.js';
 
 export const aiEnrichmentRouter = Router();
 const admin = requireRole('admin');
@@ -192,6 +192,57 @@ aiEnrichmentRouter.post('/api/admin/ai/fragile-scan', admin, async (_req: Reques
 aiEnrichmentRouter.post('/api/admin/ai/enrich-useful-batch', admin, async (_req: Request, res: Response, next: NextFunction) => {
   try {
     res.status(202).json(await enqueueUsefulBatch());
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** Lote em escala: ativos, não arquivados, sem NCM ou sem descrição — até AI_BATCH_SIZE. */
+aiEnrichmentRouter.post('/api/admin/ai/enrich-batch-catalog', admin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.status(202).json(await enqueueAiTestBatch());
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** Saúde da fila de IA: contadores BullMQ + falhas agrupadas + sugestões pendentes. */
+aiEnrichmentRouter.get('/api/admin/ai/queue-health', admin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const [deadLetters, deadErrors, suggestions] = await Promise.all([
+      query<{ status: string; count: number }>(
+        `SELECT status, count(*)::int AS count FROM dead_letters
+         WHERE queue = 'ai-enrichment-queue' GROUP BY status`
+      ),
+      query<{ error: string; count: number }>(
+        `SELECT error, count(*)::int AS count
+         FROM dead_letters WHERE queue = 'ai-enrichment-queue' AND status = 'open'
+         GROUP BY error ORDER BY count DESC LIMIT 5`
+      ),
+      query<{ total: number; with_ncm: number; with_description: number }>(
+        `SELECT count(*)::int AS total,
+                count(suggested_ncm)::int AS with_ncm,
+                count(suggested_description)::int AS with_description
+         FROM ai_enrichment_suggestions WHERE status = 'pending'`
+      ),
+    ]);
+    let counts: Record<string, number> | null = null;
+    try {
+      counts = await Promise.race([
+        getAiQueue().getJobCounts('waiting', 'active', 'completed', 'failed', 'delayed'),
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('redis timeout')), 3_000)),
+      ]);
+    } catch {
+      counts = null; // Redis indisponível — devolvemos o que o banco sabe
+    }
+    res.json({
+      queue: 'ai-enrichment-queue',
+      available: counts !== null,
+      counts: counts ?? {},
+      deadLetters: deadLetters.rows,
+      topErrors: deadErrors.rows.map((row) => ({ error: (row.error ?? '').split('\n')[0], count: row.count })),
+      pendingSuggestions: suggestions.rows[0] ?? { total: 0, with_ncm: 0, with_description: 0 },
+    });
   } catch (error) {
     next(error);
   }

@@ -13,6 +13,7 @@ export const OBSERVED_QUEUES = [
   { name: 'publish-marketplace', label: 'Publicação' },
   { name: 'catalog-import', label: 'Importação' },
   { name: 'catalog-batch', label: 'Lote do catálogo' },
+  { name: 'ai-enrichment-queue', label: 'Enriquecimento IA' },
 ] as const;
 
 export interface QueueMetric {
