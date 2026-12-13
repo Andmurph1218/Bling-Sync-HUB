@@ -4,7 +4,7 @@ import { requireRole } from '../auth/middleware.js';
 import { loadConnectors } from '../connectors/load.js';
 import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
-import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan } from '../queues/ai-enrichment-worker.js';
+import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch } from '../queues/ai-enrichment-worker.js';
 
 export const aiEnrichmentRouter = Router();
 const admin = requireRole('admin');
@@ -184,6 +184,14 @@ aiEnrichmentRouter.post('/api/admin/ai/dedup-scan', admin, async (_req: Request,
 aiEnrichmentRouter.post('/api/admin/ai/fragile-scan', admin, async (_req: Request, res: Response, next: NextFunction) => {
   try {
     res.status(202).json(await enqueueFragileScan());
+  } catch (error) {
+    next(error);
+  }
+});
+
+aiEnrichmentRouter.post('/api/admin/ai/enrich-useful-batch', admin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.status(202).json(await enqueueUsefulBatch());
   } catch (error) {
     next(error);
   }

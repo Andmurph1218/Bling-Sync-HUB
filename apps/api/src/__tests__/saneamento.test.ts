@@ -398,6 +398,30 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     expect(byId.get(keep)).toBe(false);
   });
 
+  it('enrich-useful-batch enfileira só os úteis pendentes, nunca os descartáveis', async () => {
+    const collected: string[] = [];
+    setAiEnrichmentEnqueueForTests(async (productId) => { collected.push(productId); });
+    try {
+      const useful = await insertProduct({ erpId: '900', sku: 'USF-1', name: 'Produto útil sem dados' });
+      const disposable = await insertProduct({ erpId: '901', sku: 'DIS-2', name: 'DIS-2' });
+      await query(`INSERT INTO catalog_fragile_candidates (product_id, criteria_count, criteria, ai_verdict)
+                   VALUES ($1, 3, '["price","stock","image"]', 'useful')`, [useful]);
+      await query(`INSERT INTO catalog_fragile_candidates (product_id, criteria_count, criteria, ai_verdict)
+                   VALUES ($1, 4, '["price","stock","image","name"]', 'disposable')`, [disposable]);
+
+      const res = await request(app)
+        .post('/api/admin/ai/enrich-useful-batch')
+        .set('Cookie', cookies.get('admin')!)
+        .send({});
+      expect(res.status).toBe(202);
+      expect(res.body.queued).toBeGreaterThanOrEqual(1);
+      expect(collected).toContain(useful);
+      expect(collected).not.toContain(disposable);
+    } finally {
+      setAiEnrichmentEnqueueForTests(null);
+    }
+  });
+
   it('GET saneamento lista pares com veredito e frágeis pendentes', async () => {
     const res = await request(app).get('/api/admin/ai/saneamento').set('Cookie', cookies.get('admin')!);
     expect(res.status).toBe(200);

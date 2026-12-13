@@ -180,6 +180,28 @@ export async function enqueueFragileScan(): Promise<{ accepted: true; queued: nu
   return { accepted: true, queued: candidates.length };
 }
 
+/** Produtos que a IA marcou como 'useful' no saneamento — vale enriquecer, não arquivar. */
+export async function selectUsefulProducts(limit = 500): Promise<string[]> {
+  const rows = await query<{ id: string }>(
+    `SELECT c.product_id::text AS id
+     FROM catalog_fragile_candidates c
+     JOIN master_products mp ON mp.id = c.product_id
+     WHERE c.ai_verdict = 'useful' AND c.status = 'pending'
+       AND mp.archived_at IS NULL AND mp.catalog_status = 'active'
+     ORDER BY c.product_id
+     LIMIT $1`,
+    [limit]
+  );
+  return rows.rows.map((row) => row.id);
+}
+
+/** Enfileira os 'useful' do saneamento como jobs 'enrich' (só sugestão, nada vai ao Bling). */
+export async function enqueueUsefulBatch(): Promise<{ accepted: true; queued: number }> {
+  const productIds = await selectUsefulProducts(env.AI_BATCH_SIZE);
+  for (const productId of productIds) await enqueueProduct(productId);
+  return { accepted: true, queued: productIds.length };
+}
+
 /**
  * Gera as sugestões de UM produto e grava em ai_enrichment_suggestions como 'pending'.
  * Não escreve no Bling nem no cadastro — a aprovação é decisão do operador.
