@@ -474,9 +474,8 @@ test('problemas: lote de IA envia 50 produtos e painel aprova e rejeita sugestõ
 test('problemas: aba Saneamento lista duplicidades e frágeis, arquiva sem tocar o ERP', async ({ page }) => {
   await fixtures(page, 'light');
   page.on('dialog', (dialog) => void dialog.accept());
-  await page.goto(`${base}/problemas`);
+  await page.goto(`${base}/problemas?filtro=saneamento`);
 
-  await page.getByRole('button', { name: /Saneamento do Catálogo/ }).click();
   await expect(page.getByText('Protetor ATL-389 150V')).toBeVisible();
   await expect(page.getByText('Protetor Contra Surtos 150V')).toBeVisible();
   await expect(page.getByText('IA: mesmo produto')).toBeVisible();
@@ -495,9 +494,8 @@ test('problemas: aba Saneamento lista duplicidades e frágeis, arquiva sem tocar
 test('problemas: saneamento arquiva frágil selecionado sem inativar o ERP por padrão', async ({ page }) => {
   await fixtures(page, 'light');
   page.on('dialog', (dialog) => void dialog.accept());
-  await page.goto(`${base}/problemas`);
+  await page.goto(`${base}/problemas?filtro=saneamento`);
 
-  await page.getByRole('button', { name: /Saneamento do Catálogo/ }).click();
   const archive = page.waitForRequest((req) =>
     new URL(req.url()).pathname === '/api/admin/ai/saneamento/archive' && req.method() === 'POST'
     && req.postDataJSON()?.inactivateInErp === false);
@@ -510,9 +508,8 @@ test('problemas: saneamento arquiva frágil selecionado sem inativar o ERP por p
 test('problemas: veredito different esconde Mesclar e confirma o par sem arquivar', async ({ page }) => {
   await fixtures(page, 'light');
   page.on('dialog', (dialog) => void dialog.accept());
-  await page.goto(`${base}/problemas`);
+  await page.goto(`${base}/problemas?filtro=saneamento`);
 
-  await page.getByRole('button', { name: /Saneamento do Catálogo/ }).click();
   // Par 'different': botão neutro de confirmação, sem opção destrutiva no card.
   const pairDifferent = page.locator('article').filter({ hasText: 'Cabo 2mm Azul' });
   await expect(pairDifferent.getByRole('button', { name: 'Confirmar que são Diferentes' })).toBeVisible();

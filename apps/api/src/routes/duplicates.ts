@@ -120,6 +120,11 @@ duplicatesRouter.post('/api/duplicates/merge-batch', writer, async (req: Request
          WHERE status = 'open' AND conflict_type <> 'marketplace' AND product_id = $1`,
         [pair.archiveProductId]
       );
+      await query(
+        `UPDATE catalog_fragile_candidates SET status = 'archived', reviewed_at = now()
+         WHERE product_id = $1 AND status = 'pending'`,
+        [pair.archiveProductId]
+      );
       if (masterId) {
         await query(
           `UPDATE duplicate_alerts SET status = 'resolved', resolved_at = now()
