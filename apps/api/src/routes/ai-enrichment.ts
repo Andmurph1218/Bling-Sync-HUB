@@ -241,6 +241,7 @@ aiEnrichmentRouter.get('/api/admin/ai/saneamento', reader, async (_req: Request,
        FROM catalog_fragile_candidates c
        JOIN master_products mp ON mp.id = c.product_id
        WHERE c.status = 'pending'
+         AND mp.archived_at IS NULL
        ORDER BY c.ai_verdict = 'disposable' DESC, c.criteria_count DESC, c.created_at
        LIMIT 200`
     );

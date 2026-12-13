@@ -164,7 +164,7 @@ export default function ProblemasPage() {
   const [deadLetters, setDeadLetters] = useState<DeadLetter[]>([]);
   const [queues, setQueues] = useState<QueueObservability | null>(null);
   const [queueAction, setQueueAction] = useState<string | null>(null);
-  const [aiPending, setAiPending] = useState<AiSuggestion[]>([]);
+  const [, setAiPending] = useState<AiSuggestion[]>([]);
   const [aiBusy, setAiBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -200,7 +200,7 @@ export default function ProblemasPage() {
     try {
       setAiPending((await apiFetch<{ items: AiSuggestion[] }>('/api/admin/ai/suggestions?status=pending')).items);
     } catch {
-      setAiPending([]);
+      // Contagem da aba IA vive no próprio painel; falha aqui não bloqueia o resto.
     }
     setError(panelFailed || duplicatesFailed || divergencesFailed ? 'Não foi possível ler as exceções do HUB.' : null);
     setLoading(false);
@@ -522,43 +522,7 @@ export default function ProblemasPage() {
       {error && <p className="mt-4 text-sm text-rose-600 dark:text-rose-200" role="alert">{error}</p>}
       {notice && <p className="mt-4 text-sm text-text-muted" role="status">{notice}</p>}
 
-      <div className="mt-6 grid gap-5 lg:grid-cols-[230px_1fr]">
-        <aside className="h-fit rounded-xl border border-border-color bg-bg-surface p-2">
-          <ul className="space-y-0.5">
-            {FILTERS.map((item) => {
-              const count = item.type === 'duplicidades'
-                ? duplicates.length
-                : item.type === 'divergencias'
-                  ? divergences.length
-                  : item.type === 'aprovacao-ia'
-                    ? aiPending.length
-                    : (panel?.counts[item.type] ?? 0);
-              const active = filter === item.type;
-              return (
-                <li key={item.type}>
-                  <button
-                    type="button"
-                    onClick={() => selectFilter(item.type)}
-                    aria-pressed={active}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm ${
-                      active ? 'bg-bg-base font-semibold text-text-primary' : 'text-text-muted hover:bg-bg-base hover:text-text-primary'
-                    }`}
-                  >
-                    <span className="truncate">{item.label}</span>
-                    <span
-                      className={`min-w-[1.75rem] rounded-full px-2 py-0.5 text-center text-[11px] font-bold tabular-nums ${
-                        count > 0 ? 'bg-rose-600 text-white' : 'bg-bg-base text-text-muted'
-                      }`}
-                    >
-                      {count.toLocaleString('pt-BR')}
-                    </span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </aside>
-
+      <div className="mt-6">
         <section className="min-w-0 space-y-3">
           {systemic && (
             <div
