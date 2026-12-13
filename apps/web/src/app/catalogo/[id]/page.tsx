@@ -171,9 +171,9 @@ interface ProductDetailPayload {
 }
 
 function FichaUnicaProdutoPage({
-  params,
+  erpId,
 }: {
-  params: { id: string };
+  erpId: string;
 }) {
   const searchParams = useSearchParams();
   const requested = searchParams.get('aba');
@@ -203,8 +203,6 @@ function FichaUnicaProdutoPage({
   const [cooldown, setCooldown] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const erpId = params.id;
-
   useEffect(() => {
     if (!menuOpen) return;
     const onKey = (event: KeyboardEvent) => {
@@ -1058,10 +1056,11 @@ function FichaUnicaProdutoPage({
   );
 }
 
-export default function Page(props: { params: { id: string } }) {
+export default function Page({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = React.use(params);
   return (
     <React.Suspense fallback={<main className="px-6 py-8 text-sm text-text-muted">Carregando ficha...</main>}>
-      <FichaUnicaProdutoPage {...props} />
+      <FichaUnicaProdutoPage erpId={id} />
     </React.Suspense>
   );
 }
