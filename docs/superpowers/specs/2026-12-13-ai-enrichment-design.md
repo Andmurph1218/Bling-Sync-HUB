@@ -16,7 +16,7 @@ massa, com **aprovação humana obrigatória** antes de qualquer escrita no Blin
 
 ## Decisões aprovadas pelo operador
 
-- Modelo `gemini-2.5-flash` via `GEMINI_MODEL` (o 1.5-flash foi descontinuado).
+- Modelo `gemini-3.5-flash-lite` via `GEMINI_MODEL` (o 1.5-flash foi descontinuado).
 - "Aprovar" executa o `PATCH /produtos/{id}` **real e imediato** no Bling
   (~1 req por aprovação), obrigatoriamente pelo `ScheduledLimiter` Redis.
   Redis fora → erro amigável, sem fallback silencioso.
@@ -27,7 +27,7 @@ massa, com **aprovação humana obrigatória** antes de qualquer escrita no Blin
 ### Configuração
 
 - `.env.example` + `env.ts`: `GEMINI_API_KEY` (opcional no boot; ausência →
-  erro amigável na rota/worker), `GEMINI_MODEL` (default `gemini-2.5-flash`),
+  erro amigável na rota/worker), `GEMINI_MODEL` (default `gemini-3.5-flash-lite`),
   `AI_BATCH_SIZE` (default 50).
 - SDK `@google/genai` (versão pinada ≥7 dias no npm).
 

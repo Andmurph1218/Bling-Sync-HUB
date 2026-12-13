@@ -45,7 +45,7 @@ const envSchema = z.object({
     .optional()
     .transform((value) => value === 'true'),
   GEMINI_API_KEY: z.string().optional().default(''),
-  GEMINI_MODEL: z.string().min(1).default('gemini-2.5-flash'),
+  GEMINI_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
   AI_BATCH_SIZE: z.coerce.number().int().positive().max(500).default(50),
 });
 

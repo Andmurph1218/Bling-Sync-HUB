@@ -61,7 +61,7 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
       items: [{
         id: 's1', product_id: 'p1', erp_id: '99001', product_name: 'Protetor de Surtos', product_sku: 'AI-1',
         suggested_ncm: '85362000', ncm_justification: 'Protetor contra surtos elétricos',
-        suggested_description: '<p>Descrição gerada</p>', model: 'gemini-2.5-flash',
+        suggested_description: '<p>Descrição gerada</p>', model: 'gemini-3.5-flash-lite',
         status: 'pending', created_at: '2026-12-13T10:00:00Z',
       }],
     };
