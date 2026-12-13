@@ -53,6 +53,34 @@ interface DeadLetter {
   attempts: number;
 }
 
+/** Agrupa cartas por fila + primeira linha do erro: uma falha repetida vira 1 card. */
+interface DeadLetterGroup {
+  queue: string;
+  label: string;
+  error: string;
+  count: number;
+  attempts: number;
+}
+
+function groupDeadLetters(letters: DeadLetter[]): DeadLetterGroup[] {
+  const groups = new Map<string, DeadLetterGroup>();
+  for (const letter of letters) {
+    const errorKey = (letter.error ?? 'erro desconhecido').split('\n')[0].trim().slice(0, 140);
+    const key = `${letter.queue}|${errorKey}`;
+    const group = groups.get(key) ?? {
+      queue: letter.queue,
+      label: letter.label || letter.queue,
+      error: errorKey,
+      count: 0,
+      attempts: 0,
+    };
+    group.count += 1;
+    group.attempts += letter.attempts;
+    groups.set(key, group);
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count);
+}
+
 interface QueueMetric {
   queue: string;
   label: string;
@@ -122,7 +150,7 @@ export default function ProblemasPage() {
   const [divergences, setDivergences] = useState<DivergenceItem[]>([]);
   const [deadLetters, setDeadLetters] = useState<DeadLetter[]>([]);
   const [queues, setQueues] = useState<QueueObservability | null>(null);
-  const [replayingId, setReplayingId] = useState<string | null>(null);
+  const [queueAction, setQueueAction] = useState<string | null>(null);
   const [aiPending, setAiPending] = useState<AiSuggestion[]>([]);
   const [aiBusy, setAiBusy] = useState(false);
 
@@ -194,6 +222,7 @@ export default function ProblemasPage() {
     () => (panel?.groups ?? []).filter((group) => filter === 'todos' || group.type === filter),
     [panel, filter]
   );
+  const deadLetterGroups = useMemo(() => groupDeadLetters(deadLetters), [deadLetters]);
   const systemic = visible.filter((group) => group.count > SYSTEMIC_THRESHOLD).sort((a, b) => b.count - a.count)[0];
 
   const clearSelection = () => {
@@ -282,17 +311,40 @@ export default function ProblemasPage() {
     }
   };
 
-  const replayLetter = async (id: string) => {
-    setReplayingId(id);
+  const dismissQueue = async (queue: string) => {
+    setQueueAction(queue);
     setNotice(null);
     try {
-      await apiFetch(`/api/dead-letters/${id}/replay`, { method: 'POST' });
-      setNotice('Item reprocessado. Se a falha continuar, ele volta para esta lista.');
+      const result = await apiFetch<{ dismissed: number; failedJobsRemoved: number }>(
+        '/api/dead-letters/dismiss-queue',
+        { method: 'POST', json: { queue } }
+      );
+      setNotice(
+        `${result.dismissed.toLocaleString('pt-BR')} erro(s) limpos` +
+          (result.failedJobsRemoved > 0 ? ` e ${result.failedJobsRemoved} jobs falhos removidos da fila.` : '.')
+      );
       await load();
     } catch {
-      setNotice('Não foi possível reprocessar este item da fila morta.');
+      setNotice('Não foi possível limpar os erros desta fila.');
     } finally {
-      setReplayingId(null);
+      setQueueAction(null);
+    }
+  };
+
+  const replayQueue = async (queue: string) => {
+    setQueueAction(queue);
+    setNotice(null);
+    try {
+      const result = await apiFetch<{ replayed: number; results: Array<{ ok: boolean }> }>(
+        '/api/dead-letters/replay-queue',
+        { method: 'POST', json: { queue } }
+      );
+      setNotice(`${result.replayed.toLocaleString('pt-BR')} item(ns) reprocessados. Falhas voltam para esta lista.`);
+      await load();
+    } catch {
+      setNotice('Não foi possível reprocessar a fila.');
+    } finally {
+      setQueueAction(null);
     }
   };
 
@@ -409,25 +461,38 @@ export default function ProblemasPage() {
           </table>
         </section>
       )}
-      {deadLetters.length > 0 && (
+      {deadLetterGroups.length > 0 && (
         <section className="mt-4 space-y-2" aria-label="Fila morta">
-          {deadLetters.map((letter) => (
-            <article key={letter.id} className="flex flex-col gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <p className="text-sm font-semibold text-text-primary">{letter.label}</p>
-                <p className="mt-1 text-sm text-text-muted">{letter.error}</p>
-                <p className="mt-1 text-[11px] text-text-muted">{letter.attempts.toLocaleString('pt-BR')} {letter.attempts === 1 ? 'tentativa' : 'tentativas'}</p>
+          {deadLetterGroups.map((group) => (
+            <article key={`${group.queue}|${group.error}`} className="flex flex-col gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-text-primary">Fila: {group.label}</p>
+                <p className="mt-1 truncate text-sm text-text-muted" title={group.error}>Erro: {group.error}</p>
+                <p className="mt-1 text-[11px] font-semibold text-text-muted">
+                  {group.count.toLocaleString('pt-BR')} {group.count === 1 ? 'ocorrência' : 'ocorrências'}
+                  {' · '}{group.attempts.toLocaleString('pt-BR')} tentativas
+                </p>
               </div>
               {canWrite && (
-                <button
-                  type="button"
-                  onClick={() => void replayLetter(letter.id)}
-                  disabled={replayingId === letter.id}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-                >
-                  <RotateCw className={`h-3.5 w-3.5 ${replayingId === letter.id ? 'animate-spin' : ''}`} />
-                  Reprocessar
-                </button>
+                <div className="flex shrink-0 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void dismissQueue(group.queue)}
+                    disabled={queueAction === group.queue}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-color bg-bg-surface px-3 py-1.5 text-xs font-semibold text-text-primary disabled:opacity-50"
+                  >
+                    Limpar Erros Desta Fila
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void replayQueue(group.queue)}
+                    disabled={queueAction === group.queue}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    <RotateCw className={`h-3.5 w-3.5 ${queueAction === group.queue ? 'animate-spin' : ''}`} />
+                    Reprocessar Todos
+                  </button>
+                </div>
               )}
             </article>
           ))}

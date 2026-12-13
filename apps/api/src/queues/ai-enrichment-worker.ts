@@ -25,7 +25,7 @@ function redisConnection(): Redis {
   return new Redis(env.REDIS_URL, { maxRetriesPerRequest: null });
 }
 
-function getAiQueue(): Queue<AiEnrichJob> {
+export function getAiQueue(): Queue<AiEnrichJob> {
   if (!queue) {
     queue = new Queue<AiEnrichJob>(AI_ENRICHMENT_QUEUE_NAME, { connection: redisConnection() });
   }
@@ -275,7 +275,7 @@ export function startAiEnrichmentWorker(): Worker<AiEnrichJob> {
     if ((job?.attemptsMade ?? 0) + 1 < (job?.opts.attempts ?? 1)) return;
     void recordDeadLetter({
       queue: AI_ENRICHMENT_QUEUE_NAME,
-      payload: job?.data ?? {},
+      payload: { job: job?.name ?? 'enrich', ...(job?.data ?? {}) },
       error: error.message,
     }).catch((recordError: unknown) => {
       logger.error('Não foi possível gravar a carta morta da IA', {

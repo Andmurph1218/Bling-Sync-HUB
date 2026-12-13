@@ -241,6 +241,46 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     expect((erpCalls[erpCalls.length - 1].data as { status?: string }).status).toBe('I');
   });
 
+  it('"Confirmar que são Diferentes" resolve o par sem arquivar nenhum produto', async () => {
+    const a = await insertProduct({ erpId: '600', sku: 'DIF-A', name: 'Produto A' });
+    const b = await insertProduct({ erpId: '601', sku: 'DIF-B', name: 'Produto B' });
+    const alertA = await query<{ id: string }>(
+      `INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status) VALUES ($1,'erp_sku','601','open') RETURNING id::text AS id`, [a]);
+    await query(`INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status) VALUES ($1,'erp_sku','600','open')`, [b]);
+
+    const res = await request(app)
+      .post(`/api/duplicates/${alertA.rows[0].id}/resolve`)
+      .set('Cookie', cookies.get('operator')!)
+      .send({ action: 'dismiss' });
+    expect(res.status).toBe(200);
+
+    const alerts = await query<{ status: string }>(
+      `SELECT status FROM duplicate_alerts WHERE product_id IN ($1, $2)`, [a, b]);
+    expect(alerts.rows.every((row) => row.status === 'resolved')).toBe(true);
+
+    const products = await query<{ archived_at: string | null }>(
+      `SELECT archived_at FROM master_products WHERE id IN ($1, $2)`, [a, b]);
+    expect(products.rows.every((row) => row.archived_at === null)).toBe(true);
+  });
+
+  it('dismiss-queue fecha as cartas abertas da fila sem reprocessar', async () => {
+    await query(
+      `INSERT INTO dead_letters (queue, payload, error, attempts) VALUES ('push_jobs', '{"pushJobId":"x"}', 'boom', 2)`,
+      []
+    );
+    const res = await request(app)
+      .post('/api/dead-letters/dismiss-queue')
+      .set('Cookie', cookies.get('operator')!)
+      .send({ queue: 'push_jobs' });
+    expect(res.status).toBe(200);
+    expect(res.body.dismissed).toBe(1);
+    expect(res.body.failedJobsRemoved).toBe(0); // push_jobs não é BullMQ — nada no Redis
+
+    const status = await query<{ status: string }>(
+      `SELECT status FROM dead_letters WHERE queue = 'push_jobs'`, []);
+    expect(status.rows[0].status).toBe('dismissed');
+  });
+
   it('GET saneamento lista pares com veredito e frágeis pendentes', async () => {
     const res = await request(app).get('/api/admin/ai/saneamento').set('Cookie', cookies.get('admin')!);
     expect(res.status).toBe(200);

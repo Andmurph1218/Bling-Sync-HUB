@@ -72,6 +72,11 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
         conflict_type: 'erp_sku', other_product_id: 'pb', other_erp_id: '200',
         other_name: 'Protetor Contra Surtos 150V', other_sku: 'ATL-389B',
         ai_verdict: 'same_product', ai_justification: 'mesmo produto físico',
+      }, {
+        alert_id: 'a2', product_id: 'pc', erp_id: '300', name: 'Cabo 2mm Azul', erp_sku: 'CAB-2',
+        conflict_type: 'erp_sku', other_product_id: 'pd', other_erp_id: '400',
+        other_name: 'Cabo 2mm Verde', other_sku: 'CAB-2V',
+        ai_verdict: 'different', ai_justification: 'cores diferentes',
       }],
       fragile: [{
         candidate_id: 'c1', product_id: 'pf', name: 'XYZ123', erp_sku: 'XYZ123',
@@ -83,6 +88,16 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
     else if (path === '/api/admin/ai/fragile-scan') data = { accepted: true, queued: 1 };
     else if (path === '/api/admin/ai/saneamento/archive') data = { archived: 1, erpCalls: 0 };
     else if (path === '/api/duplicates/a1/resolve') data = { id: 'a1', status: 'resolved', action: 'archive' };
+    else if (path === '/api/duplicates/a2/resolve') data = { id: 'a2', status: 'resolved', action: 'dismiss' };
+    else if (path === '/api/dead-letters') data = {
+      items: [
+        { id: 'd1', queue: 'ai-enrichment-queue', label: 'Enriquecimento IA', error: 'This model models/gemini-2.5-flash is no longer available (404)', attempts: 3 },
+        { id: 'd2', queue: 'ai-enrichment-queue', label: 'Enriquecimento IA', error: 'This model models/gemini-2.5-flash is no longer available (404)', attempts: 3 },
+        { id: 'd3', queue: 'ai-enrichment-queue', label: 'Enriquecimento IA', error: 'This model models/gemini-2.5-flash is no longer available (404)', attempts: 3 },
+      ],
+    };
+    else if (path === '/api/dead-letters/dismiss-queue') data = { dismissed: 3, failedJobsRemoved: 44 };
+    else if (path === '/api/dead-letters/replay-queue') data = { replayed: 3, results: [] };
     else if (path === '/api/admin/ai/suggestions/s1/approve') data = { id: 's1', approved: true };
     else if (path === '/api/admin/ai/suggestions/s1/reject') data = { id: 's1', rejected: true };
     else if (path === '/api/admin/sync-category-mappings') data = { provider: 'bling', mappings: 2 };
@@ -486,4 +501,45 @@ test('problemas: saneamento arquiva frágil selecionado sem inativar o ERP por p
   await page.getByRole('button', { name: /Arquivar selecionados/ }).click();
   await archive;
   await expect(page.getByRole('status').filter({ hasText: 'arquivados' })).toBeVisible();
+});
+
+test('problemas: veredito different esconde Mesclar e confirma o par sem arquivar', async ({ page }) => {
+  await fixtures(page, 'light');
+  page.on('dialog', (dialog) => void dialog.accept());
+  await page.goto(`${base}/problemas`);
+
+  await page.getByRole('button', { name: /Saneamento do Catálogo/ }).click();
+  // Par 'different': botão neutro de confirmação, sem opção destrutiva no card.
+  const pairDifferent = page.locator('article').filter({ hasText: 'Cabo 2mm Azul' });
+  await expect(pairDifferent.getByRole('button', { name: 'Confirmar que são Diferentes' })).toBeVisible();
+  await expect(pairDifferent.getByRole('button', { name: 'Mesclar e Arquivar' })).toHaveCount(0);
+
+  // Par 'same_product': ação destrutiva destacada, sem botão neutro.
+  const pairSame = page.locator('article').filter({ hasText: 'Protetor ATL-389' });
+  await expect(pairSame.getByRole('button', { name: 'Mesclar e Arquivar' })).toBeVisible();
+  await expect(pairSame.getByRole('button', { name: 'Confirmar que são Diferentes' })).toHaveCount(0);
+
+  const dismiss = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === '/api/duplicates/a2/resolve' && req.method() === 'POST'
+    && req.postDataJSON()?.action === 'dismiss');
+  await pairDifferent.getByRole('button', { name: 'Confirmar que são Diferentes' }).click();
+  await dismiss;
+  await expect(page.getByRole('status').filter({ hasText: 'produtos diferentes' })).toBeVisible();
+});
+
+test('problemas: cartas mortas agrupadas por fila+erro, limpar e reprocessar a fila', async ({ page }) => {
+  await fixtures(page, 'light');
+  await page.goto(`${base}/problemas`);
+
+  // 3 erros idênticos viram 1 card com "3 ocorrências".
+  await expect(page.getByText('Fila: Enriquecimento IA')).toBeVisible();
+  await expect(page.getByText('3 ocorrências')).toBeVisible();
+  await expect(page.locator('article').filter({ hasText: 'Fila:' })).toHaveCount(1);
+
+  const dismiss = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === '/api/dead-letters/dismiss-queue' && req.method() === 'POST'
+    && req.postDataJSON()?.queue === 'ai-enrichment-queue');
+  await page.getByRole('button', { name: 'Limpar Erros Desta Fila' }).click();
+  await dismiss;
+  await expect(page.getByRole('status').filter({ hasText: 'erro(s) limpos' })).toBeVisible();
 });

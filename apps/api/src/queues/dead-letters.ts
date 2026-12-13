@@ -1,3 +1,6 @@
+import { Queue } from 'bullmq';
+import { Redis } from 'ioredis';
+import { env } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { replayFailedPushJobById } from '../orchestrator/pipeline.js';
 
@@ -17,8 +20,12 @@ const QUEUE_LABEL: Record<string, string> = {
   'publish-marketplace': 'Publicação',
   'enrichment-queue': 'Enriquecimento',
   'erp-sync-queue': 'Sync do ERP',
+  'ai-enrichment-queue': 'Enriquecimento IA',
   push_jobs: 'Envio ao canal',
 };
+
+/** Filas BullMQ — as demais entradas de dead_letters são registros de banco. */
+const BULLMQ_QUEUES = new Set(['publish-marketplace', 'enrichment-queue', 'erp-sync-queue', 'ai-enrichment-queue']);
 
 export function deadLetterLabel(queue: string): string {
   return QUEUE_LABEL[queue] ?? queue;
@@ -91,6 +98,11 @@ export async function replayDeadLetter(id: string): Promise<{ id: string; queue:
   } else if (letter.queue === 'enrichment-queue') {
     const { enqueueEnrichment } = await import('./enrichment-worker.js');
     await enqueueEnrichment();
+  } else if (letter.queue === 'ai-enrichment-queue') {
+    const { getAiQueue } = await import('./ai-enrichment-worker.js');
+    const jobName = typeof payload.job === 'string' ? payload.job : 'enrich';
+    const { job: _tag, ...data } = payload;
+    await getAiQueue().add(jobName, data, { attempts: 3, backoff: { type: 'exponential', delay: 5000 } });
   } else if (letter.queue === 'erp-sync-queue') {
     const { enqueueErpSync } = await import('./erp-sync-worker.js');
     await enqueueErpSync();
@@ -104,4 +116,48 @@ export async function replayDeadLetter(id: string): Promise<{ id: string; queue:
 
   await query(`UPDATE dead_letters SET status = 'replayed', updated_at = now() WHERE id = $1`, [id]);
   return { id, queue: letter.queue };
+}
+
+/**
+ * "Limpar Erros Desta Fila": fecha as cartas abertas da fila como 'dismissed'
+ * e, se ela for BullMQ, remove os jobs falhos do Redis. Não reprocessa nada.
+ */
+export async function dismissQueueLetters(queue: string): Promise<{ dismissed: number; failedJobsRemoved: number }> {
+  const updated = await query<{ id: string }>(
+    `UPDATE dead_letters SET status = 'dismissed', updated_at = now()
+     WHERE queue = $1 AND status = 'open' RETURNING id`,
+    [queue]
+  );
+  let failedJobsRemoved = 0;
+  if (BULLMQ_QUEUES.has(queue)) {
+    const bull = new Queue(queue, { connection: new Redis(env.REDIS_URL, { maxRetriesPerRequest: null }) });
+    try {
+      const removed = await bull.clean(0, 5000, 'failed');
+      failedJobsRemoved = removed.length;
+    } finally {
+      await bull.close();
+    }
+  }
+  return { dismissed: updated.rows.length, failedJobsRemoved };
+}
+
+/** "Reprocessar Todos" de uma fila: replay em série, com erro por item. */
+export async function replayQueueLetters(queue: string): Promise<{
+  replayed: number;
+  results: Array<{ id: string; ok: boolean; error?: string }>;
+}> {
+  const open = await query<{ id: string }>(
+    `SELECT id FROM dead_letters WHERE queue = $1 AND status = 'open' ORDER BY updated_at LIMIT 100`,
+    [queue]
+  );
+  const results: Array<{ id: string; ok: boolean; error?: string }> = [];
+  for (const row of open.rows) {
+    try {
+      await replayDeadLetter(row.id);
+      results.push({ id: row.id, ok: true });
+    } catch (error) {
+      results.push({ id: row.id, ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { replayed: results.filter((row) => row.ok).length, results };
 }

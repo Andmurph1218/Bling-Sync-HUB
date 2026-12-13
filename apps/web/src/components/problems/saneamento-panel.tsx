@@ -104,6 +104,22 @@ export function SaneamentoPanel({
     }
   };
 
+  const confirmDifferent = async (pair: DuplicatePair) => {
+    setBusyId(pair.alert_id);
+    try {
+      await apiFetch(`/api/duplicates/${pair.alert_id}/resolve`, {
+        method: 'POST',
+        json: { action: 'dismiss' },
+      });
+      onNotice('Par confirmado como produtos diferentes. Nada foi arquivado.');
+      await load();
+    } catch (error) {
+      onNotice(error instanceof Error ? error.message : 'Não foi possível confirmar o par.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const mergeArchive = async (pair: DuplicatePair) => {
     const masterId = masters.get(pair.alert_id) ?? pair.product_id;
     const archiveId = masterId === pair.product_id ? pair.other_product_id : pair.product_id;
@@ -236,15 +252,32 @@ export function SaneamentoPanel({
                     {pair.ai_verdict ? VERDICT_LABEL[pair.ai_verdict] : 'Aguardando análise da IA'}
                     {pair.ai_justification ? ` — ${pair.ai_justification}` : ''}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => void mergeArchive(pair)}
-                    disabled={busyId !== null || !pair.other_product_id}
-                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-                  >
-                    <Archive className="h-3.5 w-3.5" />
-                    Mesclar e Arquivar
-                  </button>
+                  {/* A ação segue o veredito da IA: 'different' não pode arquivar;
+                      'same_product' destaca a ação destrutiva; sem veredito, espera. */}
+                  {pair.ai_verdict === 'different' ? (
+                    <button
+                      type="button"
+                      onClick={() => void confirmDifferent(pair)}
+                      disabled={busyId !== null}
+                      className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                    >
+                      Confirmar que são Diferentes
+                    </button>
+                  ) : pair.ai_verdict === 'same_product' ? (
+                    <button
+                      type="button"
+                      onClick={() => void mergeArchive(pair)}
+                      disabled={busyId !== null || !pair.other_product_id}
+                      className="inline-flex items-center gap-1 rounded-lg bg-orange-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                    >
+                      <Archive className="h-3.5 w-3.5" />
+                      Mesclar e Arquivar
+                    </button>
+                  ) : (
+                    <span className="rounded-lg border border-border-color bg-bg-base px-3 py-1.5 text-xs font-semibold text-text-muted">
+                      Aguardando análise da IA
+                    </span>
+                  )}
                 </div>
               </article>
             ))}

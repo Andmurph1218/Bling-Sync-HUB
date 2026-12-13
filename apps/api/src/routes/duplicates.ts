@@ -9,7 +9,7 @@ const reader = requireRole('admin', 'operator');
 const writer = requireRole('admin', 'operator');
 
 const resolveSchema = z.object({
-  action: z.enum(['link', 'archive']),
+  action: z.enum(['link', 'archive', 'dismiss']),
   /** "Mesclar e Arquivar": produto a arquivar (o duplicado). Default: o do alerta. */
   archiveProductId: z.string().uuid().optional(),
   /** Inativa o cadastro no ERP também — só admin, desligado por padrão. */
@@ -76,6 +76,22 @@ duplicatesRouter.post('/api/duplicates/:id/resolve', writer, async (req: Request
     const row = alert.rows[0];
     if (!row || row.status !== 'open') {
       res.status(404).json({ error: 'not_found' });
+      return;
+    }
+    if (parsed.data.action === 'dismiss') {
+      // "Confirmar que são Diferentes": fecha o alerta e o espelho do par.
+      // Nenhum produto é arquivado e o ERP não é tocado.
+      const other = await query<{ id: string }>(
+        `SELECT id FROM master_products WHERE erp_id = $1 LIMIT 1`,
+        [row.external_id]
+      );
+      await query(
+        `UPDATE duplicate_alerts SET status = 'resolved', resolved_at = now()
+         WHERE status = 'open' AND conflict_type <> 'marketplace'
+           AND (product_id = $1 OR product_id = $2)`,
+        [row.product_id, other.rows[0]?.id ?? row.product_id]
+      );
+      res.status(200).json({ id: row.id, status: 'resolved', action: 'dismiss' });
       return;
     }
     if (parsed.data.action === 'link') {

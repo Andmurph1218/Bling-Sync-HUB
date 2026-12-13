@@ -797,6 +797,36 @@ catalogRouter.post('/api/dead-letters/:id/replay', requireRole('operator', 'admi
   }
 });
 
+/** "Limpar Erros Desta Fila": dispensa as cartas abertas e limpa os jobs falhos do Redis. */
+catalogRouter.post('/api/dead-letters/dismiss-queue', requireRole('operator', 'admin'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const queue = String(req.body?.queue ?? '').trim();
+    if (!queue) {
+      res.status(400).json({ error: 'queue_required', message: 'Informe a fila a limpar.' });
+      return;
+    }
+    const { dismissQueueLetters } = await import('../queues/dead-letters.js');
+    res.status(200).json(await dismissQueueLetters(queue));
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** "Reprocessar Todos" de uma fila: replay das cartas abertas, uma a uma. */
+catalogRouter.post('/api/dead-letters/replay-queue', requireRole('operator', 'admin'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const queue = String(req.body?.queue ?? '').trim();
+    if (!queue) {
+      res.status(400).json({ error: 'queue_required', message: 'Informe a fila a reprocessar.' });
+      return;
+    }
+    const { replayQueueLetters } = await import('../queues/dead-letters.js');
+    res.status(200).json(await replayQueueLetters(queue));
+  } catch (error) {
+    next(error);
+  }
+});
+
 catalogRouter.get(
   '/api/catalog/publish-queue',
   requireRole('operator', 'admin'),
