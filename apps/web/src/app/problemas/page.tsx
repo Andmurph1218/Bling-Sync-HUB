@@ -388,8 +388,10 @@ export default function ProblemasPage() {
     setAiBusy(true);
     setNotice(null);
     try {
-      const result = await apiFetch<{ accepted: true; queued: number }>('/api/admin/ai/enrich-test-batch', { method: 'POST' });
-      setNotice(`${result.queued.toLocaleString('pt-BR')} produtos enviados para a IA.`);
+      const result = await apiFetch<{ accepted: true; queued: number }>('/api/admin/ai/enrich-batch-catalog', { method: 'POST' });
+      setNotice(
+        `${result.queued.toLocaleString('pt-BR')} produtos enviados para a IA (NCM, descrição, SEO, nome e atributos).`
+      );
       selectFilter('aprovacao-ia');
     } catch {
       setNotice('Não foi possível enviar o lote para a IA.');
@@ -421,7 +423,7 @@ export default function ProblemasPage() {
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
             >
               <Sparkles className={`h-3.5 w-3.5 ${aiBusy ? 'animate-pulse' : ''}`} />
-              Enriquecer com IA (Lote Teste)
+              Enriquecer com IA (Lote 500)
             </button>
           )}
           <button

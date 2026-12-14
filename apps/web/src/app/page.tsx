@@ -665,7 +665,11 @@ export default function HomePage() {
               }
             >
               <ul className="space-y-1.5 text-xs" aria-label="Checklist de go-live">
-                <GoLiveItem ok={goLive.gates.backlogOk} label="Backlog de IA" detail={`${formatCount(goLive.ai.backlog)} pendentes (${goLive.ai.progressPct}% concluído)`} />
+                <GoLiveItem
+                  ok={goLive.gates.backlogOk}
+                  label="Backlog de IA"
+                  detail={`${formatCount(goLive.ai.backlog)} por enriquecer (${goLive.ai.progressPct}%) · ${formatCount(goLive.ai.pendingSuggestions)} sugestões pendentes`}
+                />
                 <GoLiveItem ok={goLive.gates.saneamentoOk} label="Saneamento zerado" detail={`${goLive.saneamento.openDuplicates} duplicidades · ${goLive.saneamento.pendingFragile} frágeis`} />
                 <GoLiveItem ok={goLive.warehousesUnclassified === 0} label="Depósitos classificados" detail={`${goLive.warehousesUnclassified} sem classificação`} />
                 <GoLiveItem ok={true} label="Kits limpos" detail="1.756 inativados" neutral={goLive.kitsRemaining === 0} neutralDetail={`${goLive.kitsRemaining} falsos positivos restantes`} />

@@ -301,6 +301,25 @@ describe('fila e rotas de enriquecimento por IA', () => {
     expect(calls).toEqual({ standardizeProductName: 1 });
   });
 
+  it('falha isolada numa etapa não impede as demais sugestões', async () => {
+    const productId = await insertProduct({ erpId: '912', sku: 'JOB-3', name: 'Produto Falha' });
+    const flaky = {
+      ...fakeService,
+      generateSeoMetadata: async () => { throw new Error('gemini offline'); },
+      suggestMissingAttributes: async () => { throw new Error('gemini offline'); },
+    };
+    const result = await processAiEnrichmentJob(productId, flaky as never);
+    expect(result.suggested).toBe(true);
+    const rows = await query<{ suggested_ncm: string | null; suggested_name: string | null; suggested_tags: unknown }>(
+      `SELECT suggested_ncm, suggested_name, suggested_tags FROM ai_enrichment_suggestions WHERE product_id = $1`,
+      [productId]
+    );
+    // SEO e atributos falharam → nulos; NCM, descrição e nome sobreviveram.
+    expect(rows.rows[0].suggested_ncm).toBe('85362000');
+    expect(rows.rows[0].suggested_name).toBe('Protetor Contra Surtos DPS 150V');
+    expect(rows.rows[0].suggested_tags).toBeNull();
+  });
+
   it('rota de lote enfileira os candidatos e exige admin', async () => {
     expect((await request(app).post('/api/admin/ai/enrich-test-batch')).status).toBe(401);
     expect((await request(app).post('/api/admin/ai/enrich-test-batch').set('Cookie', cookies.get('operator')!)).status).toBe(403);

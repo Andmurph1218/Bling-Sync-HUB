@@ -278,13 +278,29 @@ export async function processAiEnrichmentJob(
   let ncmJustification = '';
   let suggestedDescription: string | null = null;
 
+  // Cada etapa é isolada: uma falha no Gemini não pode derrubar as outras.
+  const tryStep = async <T>(step: string, fn: () => Promise<T>): Promise<T | null> => {
+    try {
+      return await fn();
+    } catch (error) {
+      logger.warn('ia etapa falhou; seguindo para as demais', {
+        productId,
+        step,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  };
+
   if (!product.ncm?.trim()) {
-    const suggestion = await service.suggestNcm(name, product.description);
-    suggestedNcm = suggestion.ncm;
-    ncmJustification = suggestion.justification;
+    const suggestion = await tryStep('ncm', () => service.suggestNcm(name, product.description));
+    suggestedNcm = suggestion?.ncm ?? null;
+    ncmJustification = suggestion?.justification ?? '';
   }
   if (!product.description?.trim()) {
-    suggestedDescription = await service.generateRichDescription(name, product.brand, product.category);
+    suggestedDescription = await tryStep('description', () =>
+      service.generateRichDescription(name, product.brand, product.category)
+    );
   }
 
   // SEO: só gera quando tags, meta description e slug estiverem todos vazios.
@@ -294,13 +310,19 @@ export async function processAiEnrichmentJob(
     (product.meta_description?.trim().length ?? 0) >= 30 &&
     (product.seo_slug?.trim().length ?? 0) >= 5;
   if (!hasSeo) {
-    seo = await service.generateSeoMetadata(name, product.brand, product.description, product.category);
+    seo = await tryStep('seo', () =>
+      service.generateSeoMetadata(name, product.brand, product.description, product.category)
+    );
   }
 
   // Nome padronizado — sempre avalia; a IA devolve o próprio nome quando já está bom.
-  const nameSuggestion = await service.standardizeProductName(name, product.brand, product.erp_sku);
+  const nameSuggestion = await tryStep('name', () =>
+    service.standardizeProductName(name, product.brand, product.erp_sku)
+  );
   const suggestedName =
-    nameSuggestion.suggestedName && nameSuggestion.suggestedName !== name ? nameSuggestion.suggestedName : null;
+    nameSuggestion?.suggestedName && nameSuggestion.suggestedName !== name
+      ? nameSuggestion.suggestedName
+      : null;
 
   // Atributos técnicos: só chama se algo estiver faltando.
   let attributes: Awaited<ReturnType<GeminiEnrichmentService['suggestMissingAttributes']>> | null = null;
@@ -310,15 +332,17 @@ export async function processAiEnrichmentJob(
   const missingBrand = !product.brand?.trim();
   const missingEan = !product.ean?.trim();
   if (missingWeight || missingDims || missingBrand || missingEan) {
-    attributes = await service.suggestMissingAttributes(name, {
-      weight: product.weight,
-      dimensions:
-        !missingDims && product.width && product.height && product.depth
-          ? `${product.width}x${product.height}x${product.depth}`
-          : null,
-      brand: product.brand,
-      ean: product.ean,
-    });
+    attributes = await tryStep('attributes', () =>
+      service.suggestMissingAttributes(name, {
+        weight: product.weight,
+        dimensions:
+          !missingDims && product.width && product.height && product.depth
+            ? `${product.width}x${product.height}x${product.depth}`
+            : null,
+        brand: product.brand,
+        ean: product.ean,
+      })
+    );
   }
 
   const hasContent =
@@ -344,7 +368,7 @@ export async function processAiEnrichmentJob(
       ncmJustification,
       suggestedDescription,
       suggestedName,
-      suggestedName ? nameSuggestion.justification : null,
+      suggestedName ? nameSuggestion?.justification ?? null : null,
       seo && seo.tags.length > 0 ? JSON.stringify(seo.tags) : null,
       seo?.metaDescription ?? null,
       seo?.slug ?? null,
