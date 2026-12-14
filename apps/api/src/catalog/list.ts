@@ -348,7 +348,7 @@ const DUPLICATE_EAN_DISPLAY = `(dv.ean IS NOT NULL AND dv.ean <> '' AND dv.ean I
  * Quantos dos 9 itens do checklist de catálogo estão ok. O percentual exibido é
  * `round(ok / 9 * 100)`, então ordenar por esta contagem ordena pelo percentual.
  */
-function completenessOkSql(channels: readonly CatalogChannel[]): string {
+export function completenessOkSql(channels: readonly CatalogChannel[]): string {
   const mapped = channels.map((channel) => mappedCategorySql('mp', channel));
   return `(
     CASE WHEN COALESCE(trim(mp.erp_sku), '') <> '' THEN 1 ELSE 0 END +

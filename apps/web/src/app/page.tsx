@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { Toaster, ToastMessage } from '../components/toaster';
 import Link from 'next/link';
-import { Activity, Boxes, Gauge, Link2, ListChecks, RefreshCw, Share2, Shield, Sparkles } from 'lucide-react';
+import { Activity, Boxes, Gauge, Link2, ListChecks, RefreshCw, Rocket, Share2, Shield, Sparkles } from 'lucide-react';
 import {
   fetchOperationalState,
   OperationalStatePayload,
@@ -57,6 +57,35 @@ function QuickAction({
       {icon}
       {label}
     </Button>
+  );
+}
+
+/** Linha do checklist de go-live: verde quando ok, âmbar quando pendente. */
+function GoLiveItem({
+  ok,
+  label,
+  detail,
+  neutral,
+  neutralDetail,
+}: {
+  ok: boolean;
+  label: string;
+  detail: string;
+  neutral?: boolean;
+  neutralDetail?: string;
+}) {
+  const showNeutral = ok && neutral === false;
+  return (
+    <li className="flex items-center justify-between gap-3">
+      <span className="flex items-center gap-1.5 font-semibold text-text-primary">
+        <span
+          aria-hidden
+          className={`inline-block h-1.5 w-1.5 rounded-full ${ok ? 'bg-emerald-500' : 'bg-amber-500'}`}
+        />
+        {label}
+      </span>
+      <span className="text-right text-text-muted">{showNeutral ? neutralDetail : detail}</span>
+    </li>
   );
 }
 
@@ -115,6 +144,18 @@ interface AiBacklog {
   progressPct: number;
 }
 
+interface GoLiveStatus {
+  catalog: { totalActive: number; avgCompleteness: number; ready100: number };
+  ai: { backlog: number; pendingSuggestions: number; progressPct: number };
+  saneamento: { openDuplicates: number; pendingFragile: number };
+  kitsRemaining: number;
+  warehousesUnclassified: number;
+  livePublishing: boolean;
+  pilot: { active: boolean; startedAt: string | null; skus: string[] };
+  gates: { backlogOk: boolean; saneamentoOk: boolean; warehousesOk: boolean };
+  canStartPilot: boolean;
+}
+
 export default function HomePage() {
   const { hasRole } = useCurrentRole();
   const [state, setState] = useState<OperationalStatePayload | null>(null);
@@ -139,6 +180,8 @@ export default function HomePage() {
   const [enrichmentLive, setEnrichmentLive] = useState(false);
   const [duplicateCount, setDuplicateCount] = useState(0);
   const [aiBacklog, setAiBacklog] = useState<AiBacklog | null>(null);
+  const [goLive, setGoLive] = useState<GoLiveStatus | null>(null);
+  const [pilotBusy, setPilotBusy] = useState(false);
 
   const pullSyncStatus = async () => {
     try {
@@ -188,6 +231,11 @@ export default function HomePage() {
       } catch {
         setAiBacklog(null); // viewer sem permissão não vê o card
       }
+      try {
+        setGoLive(await apiFetch<GoLiveStatus>('/api/pilot/status'));
+      } catch {
+        setGoLive(null); // viewer sem permissão não vê o card
+      }
     } catch {
       setState(null);
       setLoadError('Não foi possível ler o banco. Nenhum número de exemplo é exibido.');
@@ -222,6 +270,40 @@ export default function HomePage() {
       ]);
     } finally {
       setEnriching(false);
+    }
+  };
+
+  const togglePilot = async () => {
+    if (!goLive) return;
+    setPilotBusy(true);
+    const id = `toast-${Date.now()}`;
+    try {
+      if (goLive.pilot.active) {
+        await apiFetch('/api/admin/pilot/stop', { method: 'POST' });
+        setToasts((current) => [
+          ...current,
+          { id, variant: 'warning', title: 'Piloto encerrado — publicação real desligada' },
+        ]);
+      } else {
+        const result = await apiFetch<{ skus: string[] }>('/api/admin/pilot/start', { method: 'POST' });
+        setToasts((current) => [
+          ...current,
+          {
+            id,
+            variant: 'success',
+            title: `Piloto iniciado: ${result.skus.length} SKUs na allowlist`,
+            body: 'Publicação real ligada apenas para o piloto. Acompanhe em Problemas por 48h.',
+          },
+        ]);
+      }
+      setGoLive(await apiFetch<GoLiveStatus>('/api/pilot/status'));
+    } catch (error) {
+      setToasts((current) => [
+        ...current,
+        { id, variant: 'warning', title: error instanceof Error ? error.message : 'Falha na ação do piloto' },
+      ]);
+    } finally {
+      setPilotBusy(false);
     }
   };
 
@@ -564,6 +646,48 @@ export default function HomePage() {
                 <p className="mt-1">
                   <span className="font-semibold tabular-nums text-text-primary">{formatCount(aiBacklog.pendingSuggestions)}</span> sugestões aguardando aprovação
                 </p>
+              </div>
+            </CockpitCard>
+          )}
+
+          {goLive && (
+            <CockpitCard
+              label="Status do Go-Live"
+              icon={<Rocket className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" aria-hidden />}
+              aside={
+                goLive.livePublishing ? (
+                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-400/10 dark:text-emerald-300">
+                    PUBLICANDO
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-text-muted">simulação</span>
+                )
+              }
+            >
+              <ul className="space-y-1.5 text-xs" aria-label="Checklist de go-live">
+                <GoLiveItem ok={goLive.gates.backlogOk} label="Backlog de IA" detail={`${formatCount(goLive.ai.backlog)} pendentes (${goLive.ai.progressPct}% concluído)`} />
+                <GoLiveItem ok={goLive.gates.saneamentoOk} label="Saneamento zerado" detail={`${goLive.saneamento.openDuplicates} duplicidades · ${goLive.saneamento.pendingFragile} frágeis`} />
+                <GoLiveItem ok={goLive.warehousesUnclassified === 0} label="Depósitos classificados" detail={`${goLive.warehousesUnclassified} sem classificação`} />
+                <GoLiveItem ok={true} label="Kits limpos" detail="1.756 inativados" neutral={goLive.kitsRemaining === 0} neutralDetail={`${goLive.kitsRemaining} falsos positivos restantes`} />
+                <GoLiveItem ok={goLive.pilot.active} label="Piloto de 48h" detail={goLive.pilot.active ? `em andamento desde ${new Date(goLive.pilot.startedAt!).toLocaleDateString('pt-BR')}` : 'aguardando início'} />
+              </ul>
+              <div className="mt-auto border-t border-border-color/60 pt-3 dark:border-white/[0.07]">
+                {goLive.pilot.active ? (
+                  <Button variant="secondary" className="w-full rounded-full" onClick={() => void togglePilot()} disabled={pilotBusy} aria-busy={pilotBusy}>
+                    Encerrar Piloto (desliga publicação real)
+                  </Button>
+                ) : (
+                  <>
+                    <Button variant="primary" className="w-full rounded-full" onClick={() => void togglePilot()} disabled={pilotBusy || !goLive.canStartPilot} aria-busy={pilotBusy}>
+                      Iniciar Piloto de 48h
+                    </Button>
+                    {!goLive.canStartPilot && (
+                      <p className="mt-1.5 text-[11px] text-text-muted">
+                        Habilite os itens acima para liberar o piloto (10 SKUs com checklist 100% e CRE &gt; 70).
+                      </p>
+                    )}
+                  </>
+                )}
               </div>
             </CockpitCard>
           )}

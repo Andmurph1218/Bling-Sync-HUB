@@ -1,0 +1,42 @@
+import { NextFunction, Request, Response, Router } from 'express';
+import { requireRole } from '../auth/middleware.js';
+import { getGoLiveStatus, PilotError, startPilot, stopPilot } from '../services/pilot.service.js';
+
+export const pilotRouter = Router();
+const reader = requireRole('admin', 'operator');
+const admin = requireRole('admin');
+
+/** GET /api/pilot/status — estado do checklist de Go-Live (leitura). */
+pilotRouter.get('/api/pilot/status', reader, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.status(200).json(await getGoLiveStatus());
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * POST /api/admin/pilot/start — seleciona os 10 SKUs mais prontos
+ * (checklist 100% + CRE > 70), grava a allowlist e liga a publicação real.
+ */
+pilotRouter.post('/api/admin/pilot/start', admin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const startedBy = (req as Request & { user?: { email?: string } }).user?.email ?? null;
+    res.status(200).json(await startPilot(startedBy));
+  } catch (error) {
+    if (error instanceof PilotError) {
+      res.status(error.code === 'already_running' ? 409 : 422).json({ error: error.code, message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+/** POST /api/admin/pilot/stop — desliga a publicação real e fecha o piloto. */
+pilotRouter.post('/api/admin/pilot/stop', admin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.status(200).json(await stopPilot());
+  } catch (error) {
+    next(error);
+  }
+});
