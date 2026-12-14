@@ -530,15 +530,26 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7707')).toBe(false);
   });
 
-  it('kits/cleanup ignora "kit" embutido em marca/part number (Eletrokit, Spl21kit)', async () => {
+  it('kits/cleanup pega "kit" seguido de dígito (Kit4, kit100)', async () => {
+    await insertKitFormato('7710', 'K4', 'Kit4 Tampa Poliwetzel Pvc Cega', 'S');
+    const res = await request(app)
+      .post('/api/admin/kits/cleanup?dry_run=true')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ limit: 200 });
+    expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7710')).toBe(true);
+  });
+
+  it('kits/cleanup ignora "kit" embutido em marca/part number (Eletrokit, Spl21kit, Makita)', async () => {
     await insertKitFormato('7708', 'EKT-1', 'Conector Cinza Eletrokit', 'S');
     await insertKitFormato('7709', 'SPL-1', 'Tomada Spl21kit S2116', 'S');
+    await insertKitFormato('7711', '5902b', 'Protetor Movel Serra Makita 5902b', 'S');
     const res = await request(app)
       .post('/api/admin/kits/cleanup?dry_run=true')
       .set('Cookie', cookies.get('admin')!)
       .send({ limit: 200 });
     expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7708')).toBe(false);
     expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7709')).toBe(false);
+    expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7711')).toBe(false);
   });
 
   it('kits/cleanup não chama produtos sem "kit" no nome', async () => {

@@ -48,8 +48,12 @@ interface KitRow {
  * (Simples/Variação) em vez de 'E' (Estrutura). Kits reais (formato 'E') e
  * produtos sem snapshot de formato não entram na lista.
  */
-/** "kit" como palavra isolada — exclui marcas/part numbers (Eletrokit, Spl21kit). */
-const KIT_WORD = /(^|[^a-z0-9])kit([^a-z0-9]|$)/i;
+/**
+ * "kit" como palavra isolada ou seguida de dígito (Kit4, (kit100), kit8pçs) —
+ * exclui marcas/part numbers (Eletrokit, Spl21kit, Makita) pois exige que o
+ * caractere anterior não seja letra.
+ */
+const KIT_WORD = /(^|[^a-z0-9])kit([^a-z0-9]|$)|(^|[^a-z])kit\d/i;
 
 export async function selectKitProducts(limit = 50): Promise<KitRow[]> {
   // O filtro de palavra é aplicado em JS: o volume é pequeno (centenas) e o
