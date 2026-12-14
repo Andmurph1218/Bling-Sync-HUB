@@ -68,6 +68,7 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
   const cookies = new Map<string, string>();
   const previousErp = process.env.ACTIVE_ERP;
   const erpCalls: Array<{ erpId: string; data: unknown }> = [];
+  let deleteStatusForTests = 204;
 
   const dupService = new GeminiEnrichmentService(
     new ScriptedGemini('{"duplicado":true,"justificativa":"mesmo produto físico"}') as never
@@ -88,6 +89,8 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     registerErpConnector('test-saneamento-erp', () => ({
       id: 'test-saneamento-erp',
       updateProductData: async (erpId: string, data: unknown) => { erpCalls.push({ erpId, data }); },
+      deleteProduct: async (erpId: string) => { erpCalls.push({ erpId, data: 'delete' }); return { status: deleteStatusForTests }; },
+      inactivateProduct: async (erpId: string) => { erpCalls.push({ erpId, data: 'inactivate' }); },
     } as unknown as ErpConnector));
     for (const role of ['admin', 'operator'] as const) {
       const email = `san-${role}@test.local`;
@@ -466,6 +469,61 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     });
     expect(res.body.missingNcm).toBeGreaterThan(0); // os produtos do fixture não têm NCM
     expect(res.body.progressPct).toBeLessThanOrEqual(100);
+  });
+
+  it('kits/cleanup dry_run lista sem chamar o ERP', async () => {
+    await insertProduct({ erpId: '7701', sku: 'KIT-1', name: 'Kit promocional 3 peças' });
+    const before = erpCalls.length;
+    const res = await request(app)
+      .post('/api/admin/kits/cleanup?dry_run=true')
+      .set('Cookie', cookies.get('admin')!)
+      .send({});
+    expect(res.status).toBe(200);
+    expect(res.body.dryRun).toBe(true);
+    expect(res.body.total).toBeGreaterThanOrEqual(1);
+    expect(res.body.items.every((item: { outcome: string }) => item.outcome === 'pending')).toBe(true);
+    expect(erpCalls.length).toBe(before); // zero chamadas ao ERP
+  });
+
+  it('kits/cleanup exclui quando o Bling deixa e arquiva localmente', async () => {
+    const kit = await insertProduct({ erpId: '7702', sku: 'KIT-2', name: 'kit 2 unidades' });
+    deleteStatusForTests = 204;
+    const res = await request(app)
+      .post('/api/admin/kits/cleanup')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ limit: 50 });
+    expect(res.status).toBe(200);
+    const item = res.body.items.find((i: { erpId: string }) => i.erpId === '7702');
+    expect(item.outcome).toBe('deleted');
+    const row = await query<{ archived: boolean }>(
+      `SELECT (archived_at IS NOT NULL) AS archived FROM master_products WHERE id = $1`, [kit]);
+    expect(row.rows[0]?.archived).toBe(true);
+  });
+
+  it('kits/cleanup inativa quando o DELETE é bloqueado por vínculos', async () => {
+    await insertProduct({ erpId: '7703', sku: 'KIT-3', name: 'KIT com pedido vinculado' });
+    deleteStatusForTests = 422;
+    try {
+      const res = await request(app)
+        .post('/api/admin/kits/cleanup')
+        .set('Cookie', cookies.get('admin')!)
+        .send({ limit: 50 });
+      expect(res.status).toBe(200);
+      const item = res.body.items.find((i: { erpId: string }) => i.erpId === '7703');
+      expect(item.outcome).toBe('inactivated');
+      expect(erpCalls.some((c) => c.erpId === '7703' && c.data === 'inactivate')).toBe(true);
+    } finally {
+      deleteStatusForTests = 204;
+    }
+  });
+
+  it('kits/cleanup não chama produtos sem "kit" no nome', async () => {
+    await insertProduct({ erpId: '7704', sku: 'NRM-1', name: 'Produto normal qualquer' });
+    const res = await request(app)
+      .post('/api/admin/kits/cleanup?dry_run=true')
+      .set('Cookie', cookies.get('admin')!)
+      .send({});
+    expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7704')).toBe(false);
   });
 
   it('GET saneamento lista pares com veredito e frágeis pendentes', async () => {

@@ -60,6 +60,10 @@ export interface BlingCatalogReader {
   children(parentId: string): Promise<string[]>;
   create(input: CreateProductDTO): Promise<{ erp_id: string; stockWarning: string | null }>;
   update?(externalId: string, data: ErpProductUpdateInput): Promise<void>;
+  /** DELETE /produtos/{id} — sem throw em 4xx: o chamador decide (fallback = inativar). */
+  remove?(externalId: string): Promise<{ status: number }>;
+  /** PATCH /produtos/{id}/situacoes — inativa sem apagar o histórico do ERP. */
+  setSituation?(externalId: string, situacao: 'A' | 'I'): Promise<void>;
 }
 
 let productWriterForTests: Pick<BlingCatalogReader, 'create'> | null = null;
@@ -199,7 +203,7 @@ function blingError(path: string, status: number, data: unknown): Error {
 }
 
 function httpsSend(
-  method: 'GET' | 'POST' | 'PATCH',
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
   url: string,
   token: string,
   body?: unknown
@@ -333,7 +337,7 @@ export interface RunBlingCallOptions {
  * POST com timeout ou 5xx não repete: o Bling pode ter gravado o produto.
  */
 export async function runBlingCall<T>(
-  method: 'GET' | 'POST' | 'PATCH',
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
   send: () => Promise<{ status: number; data: T; headers?: Record<string, string | undefined> }>,
   wait: (ms: number) => Promise<void> = sleep,
   options?: RunBlingCallOptions
@@ -376,7 +380,7 @@ export async function runBlingCall<T>(
 export class LiveBlingCatalogReader implements BlingCatalogReader {
   private readonly tokens = new OAuthTokenManager();
 
-  protected async call<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<{ status: number; data: T }> {
+  protected async call<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<{ status: number; data: T }> {
     let renewedAfter401 = false;
     return runBlingCall(
       method,
@@ -550,6 +554,20 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
    * Passa pela mesma cota global (`bling:rate_limit`) das leituras — se o Redis
    * cair, `call` propaga 'bling_rate_limiter_unavailable' e nada é enviado.
    */
+  /** DELETE /produtos/{id}. 4xx (vínculos com pedidos/NF) volta como status — não lança. */
+  async remove(externalId: string): Promise<{ status: number }> {
+    const path = `/produtos/${encodeURIComponent(externalId)}`;
+    const res = await this.call<unknown>('DELETE', path);
+    return { status: res.status };
+  }
+
+  /** PATCH /produtos/{id}/situacoes — o fallback oficial quando o DELETE é bloqueado. */
+  async setSituation(externalId: string, situacao: 'A' | 'I'): Promise<void> {
+    const path = `/produtos/${encodeURIComponent(externalId)}/situacoes`;
+    const res = await this.call<unknown>('PATCH', path, { situacao });
+    if (res.status >= 400) throw new ErpRejectedError(blingRejectionMessage(res.data, res.status));
+  }
+
   async update(externalId: string, data: ErpProductUpdateInput): Promise<void> {
     const body: Record<string, unknown> = {};
     if (data.title?.trim()) body.nome = data.title.trim();
@@ -734,6 +752,18 @@ export class BlingErpConnector implements ErpConnector {
     if (!this.reader.update) throw new ErpRejectedError('Este conector de ERP não aceita escrita de cadastro.');
     if (!data.title?.trim() && !data.description?.trim() && !data.ncm?.trim() && !data.status) return;
     await this.reader.update(erpId, data);
+  }
+
+  /** DELETE /produtos/{id} — devolve o status para o chamador decidir o fallback. */
+  async deleteProduct(erpId: string): Promise<{ status: number }> {
+    if (!this.reader.remove) throw new ErpRejectedError('Este conector de ERP não aceita exclusão de cadastro.');
+    return this.reader.remove(erpId);
+  }
+
+  /** PATCH /produtos/{id}/situacoes { situacao: 'I' } — inativa sem apagar o histórico. */
+  async inactivateProduct(erpId: string): Promise<void> {
+    if (!this.reader.setSituation) throw new ErpRejectedError('Este conector de ERP não aceita inativação de cadastro.');
+    await this.reader.setSituation(erpId, 'I');
   }
 
   async readCommerce(externalId: string, needs = { price: true, stock: true }): Promise<ErpCommerceSnapshot | null> {

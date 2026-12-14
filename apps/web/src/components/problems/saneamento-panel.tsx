@@ -71,6 +71,11 @@ export function SaneamentoPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [bulkBusy, setBulkBusy] = useState<'dismiss' | 'merge' | 'different' | 'disposable' | 'useful' | 'catalog' | null>(null);
+  const [kitBusy, setKitBusy] = useState<'dry' | 'run' | null>(null);
+  const [kitReport, setKitReport] = useState<{
+    dryRun: boolean; total: number; deleted: number; inactivated: number; errors: number;
+    items: Array<{ erpId: string; name: string | null; outcome: string; detail?: string }>;
+  } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -316,6 +321,30 @@ export function SaneamentoPanel({
       onNotice('Não foi possível enfileirar os produtos úteis.');
     } finally {
       setBulkBusy(null);
+    }
+  };
+
+  /** Limpeza de kits: dry-run só lista; a execução deleta ou inativa no Bling. */
+  const runKitCleanup = async (dryRun: boolean) => {
+    setKitBusy(dryRun ? 'dry' : 'run');
+    try {
+      const report = await apiFetch<NonNullable<typeof kitReport>>(
+        `/api/admin/kits/cleanup${dryRun ? '?dry_run=true' : ''}`,
+        { method: 'POST', json: {} }
+      );
+      setKitReport(report);
+      if (dryRun) {
+        onNotice(`${report.total.toLocaleString('pt-BR')} produto(s) "kit" serão processados.`);
+      } else {
+        onNotice(
+          `Limpeza concluída: ${report.deleted} excluído(s), ${report.inactivated} inativado(s), ${report.errors} erro(s).`
+        );
+        await load();
+      }
+    } catch (error) {
+      onNotice(error instanceof Error ? error.message : 'Não foi possível rodar a limpeza de kits.');
+    } finally {
+      setKitBusy(null);
     }
   };
 
@@ -625,6 +654,70 @@ export function SaneamentoPanel({
             Limpar Seleção
           </button>
         </div>
+      )}
+
+      {isAdmin && (
+        <section aria-label="Limpeza de kits" className="rounded-2xl border border-border-color bg-bg-surface p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-text-primary">Limpeza de Kits</h2>
+              <p className="mt-0.5 text-xs text-text-muted">
+                Tenta excluir no Bling; se houver vínculos, inativa o cadastro. Local só arquiva.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void runKitCleanup(true)}
+                disabled={kitBusy !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border-color px-3 py-1.5 text-xs font-semibold text-text-primary disabled:opacity-50"
+              >
+                {kitBusy === 'dry' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ScanSearch className="h-3.5 w-3.5" />}
+                Analisar Kits (Dry-run)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm(`Executar a limpeza em ${kitReport?.total ?? 'até 50'} kit(s)? Tenta excluir no Bling e inativa o que tiver vínculo.`)) {
+                    void runKitCleanup(false);
+                  }
+                }}
+                disabled={kitBusy !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {kitBusy === 'run' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                {kitBusy === 'run' ? `Processando ${kitReport?.total ?? 50} kits...` : 'Executar Limpeza'}
+              </button>
+            </div>
+          </div>
+          {kitReport && (
+            <div className="mt-4 space-y-1.5" role="status">
+              <p className="text-xs font-semibold text-text-primary">
+                {kitReport.dryRun
+                  ? `${kitReport.total.toLocaleString('pt-BR')} produto(s) "kit" encontrados — nenhuma chamada ao Bling foi feita.`
+                  : `${kitReport.deleted} excluído(s) · ${kitReport.inactivated} inativado(s) · ${kitReport.errors} erro(s)`}
+              </p>
+              <ul className="max-h-48 space-y-1 overflow-y-auto text-xs text-text-muted" tabIndex={0} role="region" aria-label="Relatório da limpeza de kits">
+                {kitReport.items.slice(0, 50).map((item) => (
+                  <li key={item.erpId} className="flex items-center justify-between gap-3 rounded-lg border border-border-color/60 bg-bg-base/50 px-3 py-1.5 dark:border-white/[0.07]">
+                    <span className="truncate">{item.name ?? item.erpId}</span>
+                    <span className={`shrink-0 font-semibold ${
+                      item.outcome === 'deleted' ? 'text-emerald-700 dark:text-[#52dc86]'
+                      : item.outcome === 'inactivated' ? 'text-amber-700 dark:text-amber-300'
+                      : item.outcome === 'error' ? 'text-red-700 dark:text-red-300'
+                      : 'text-text-muted'
+                    }`}>
+                      {item.outcome === 'deleted' ? 'Excluído'
+                        : item.outcome === 'inactivated' ? 'Inativado'
+                        : item.outcome === 'error' ? `Erro${item.detail ? `: ${item.detail}` : ''}`
+                        : 'Pendente'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
       )}
     </div>
   );

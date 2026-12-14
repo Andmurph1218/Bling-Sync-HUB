@@ -17,6 +17,7 @@ import { integrationCatalogRouter } from './routes/integration-catalog.js';
 import { marketplaceAttributesRouter } from './routes/marketplace-attributes.js';
 import { usersAdminRouter } from './routes/users-admin.js';
 import { duplicatesRouter } from './routes/duplicates.js';
+import { kitsRouter } from './routes/kits.js';
 import { reconciliationRouter } from './routes/reconciliation.js';
 import { reportsRouter } from './routes/reports.js';
 import { warehousesRouter } from './routes/warehouses.js';
@@ -57,6 +58,7 @@ export function createApp(): Express {
   app.use(marketplaceAttributesRouter);
   app.use(usersAdminRouter);
   app.use(duplicatesRouter);
+  app.use(kitsRouter);
   app.use(reconciliationRouter);
   app.use(reportsRouter);
   app.use(warehousesRouter);

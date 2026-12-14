@@ -137,6 +137,10 @@ export interface ErpConnector {
   createProduct(productData: CreateProductDTO): Promise<{ erp_id: string; stockWarning: string | null }>;
   /** Escrita parcial no cadastro do ERP (título, descrição, NCM). Passa pelo limitador de cota. */
   updateProductData?(erpId: string, data: { title?: string; description?: string; ncm?: string; status?: 'A' | 'I' }): Promise<void>;
+  /** DELETE do cadastro no ERP. Devolve o status — vínculos (pedidos/NF) costumam responder 4xx. */
+  deleteProduct?(erpId: string): Promise<{ status: number }>;
+  /** PATCH de situação no ERP — fallback quando o DELETE é bloqueado por vínculos. */
+  inactivateProduct?(erpId: string): Promise<void>;
   recordUrl?(erpId: string): string;
 }
 
