@@ -13,9 +13,59 @@ export interface AiSuggestion {
   suggested_ncm: string | null;
   ncm_justification: string | null;
   suggested_description: string | null;
+  suggested_name: string | null;
+  name_justification: string | null;
+  suggested_tags: string[] | string | null;
+  suggested_meta_description: string | null;
+  suggested_slug: string | null;
+  suggested_weight: number | null;
+  suggested_dimensions: string | null;
+  suggested_brand: string | null;
+  suggested_ean: string | null;
+  attributes_justification: string | null;
   model: string;
   status: string;
   created_at: string;
+}
+
+type SuggestionTab = 'fiscal' | 'seo' | 'name' | 'attributes';
+
+const TABS: Array<{ id: SuggestionTab; label: string }> = [
+  { id: 'fiscal', label: 'NCM e Descrição' },
+  { id: 'seo', label: 'SEO' },
+  { id: 'name', label: 'Nome Padronizado' },
+  { id: 'attributes', label: 'Atributos Faltantes' },
+];
+
+function tagsOf(item: AiSuggestion): string[] {
+  if (Array.isArray(item.suggested_tags)) return item.suggested_tags;
+  if (typeof item.suggested_tags === 'string') {
+    try {
+      const parsed = JSON.parse(item.suggested_tags);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function hasTabContent(item: AiSuggestion, tab: SuggestionTab): boolean {
+  switch (tab) {
+    case 'fiscal':
+      return Boolean(item.suggested_ncm || item.suggested_description?.trim());
+    case 'seo':
+      return tagsOf(item).length > 0 || Boolean(item.suggested_meta_description?.trim() || item.suggested_slug?.trim());
+    case 'name':
+      return Boolean(item.suggested_name?.trim());
+    case 'attributes':
+      return Boolean(
+        item.suggested_weight ||
+          item.suggested_dimensions?.trim() ||
+          item.suggested_brand?.trim() ||
+          item.suggested_ean?.trim()
+      );
+  }
 }
 
 interface BatchResult {
@@ -35,6 +85,7 @@ export function AiApprovalPanel({
 }) {
   const [items, setItems] = useState<AiSuggestion[]>([]);
   const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState<SuggestionTab>('fiscal');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busyId, setBusyId] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -65,8 +116,13 @@ export function AiApprovalPanel({
     });
   };
 
+  const visible = items.filter((item) => hasTabContent(item, tab));
+
   const toggleAll = () => {
-    setSelected((prev) => (prev.size === items.length ? new Set() : new Set(items.map((item) => item.id))));
+    const ids = visible.map((item) => item.id);
+    setSelected((prev) =>
+      ids.every((id) => prev.has(id)) ? new Set([...prev].filter((id) => !ids.includes(id))) : new Set([...prev, ...ids])
+    );
   };
 
   const approveOne = async (id: string) => {
@@ -147,14 +203,39 @@ export function AiApprovalPanel({
 
   return (
     <div className="space-y-3">
-      {canWrite && (
+      <div className="flex flex-wrap gap-1 rounded-xl border border-border-color bg-bg-base p-1">
+        {TABS.map((t) => {
+          const count = items.filter((item) => hasTabContent(item, t.id)).length;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                tab === t.id ? 'bg-bg-surface text-text-primary shadow-sm' : 'text-text-muted hover:text-text-primary'
+              }`}
+            >
+              {t.label}
+              <span className="ml-1.5 tabular-nums text-text-muted">({count})</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {visible.length === 0 && (
+        <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
+          Nenhuma sugestão nesta categoria.
+        </p>
+      )}
+
+      {canWrite && visible.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={toggleAll}
             className="rounded-lg border border-border-color px-3 py-1.5 text-xs font-semibold text-text-primary"
           >
-            {selected.size === items.length ? 'Desmarcar todos' : 'Selecionar todos'}
+            {visible.every((item) => selected.has(item.id)) ? 'Desmarcar todos' : 'Selecionar todos'}
           </button>
           <button
             type="button"
@@ -168,7 +249,7 @@ export function AiApprovalPanel({
         </div>
       )}
 
-      {items.map((item) => (
+      {visible.map((item) => (
         <article key={item.id} className="rounded-xl border border-border-color bg-bg-surface px-4 py-3">
           <div className="flex items-start gap-3">
             {canWrite && (
@@ -184,7 +265,7 @@ export function AiApprovalPanel({
               <p className="text-sm font-semibold text-text-primary">{item.product_name ?? '(sem nome)'}</p>
               <p className="text-xs text-text-muted">{item.product_sku ?? item.erp_id}</p>
 
-              {item.suggested_ncm && (
+              {tab === 'fiscal' && item.suggested_ncm && (
                 <div className="mt-2 rounded-lg border border-border-color bg-bg-base px-3 py-2">
                   <p className="text-xs font-semibold text-text-primary">
                     NCM sugerido: <span className="tabular-nums">{item.suggested_ncm}</span>
@@ -195,7 +276,7 @@ export function AiApprovalPanel({
                 </div>
               )}
 
-              {item.suggested_description && (
+              {tab === 'fiscal' && item.suggested_description && (
                 <details className="mt-2 rounded-lg border border-border-color bg-bg-base px-3 py-2">
                   <summary className="cursor-pointer text-xs font-semibold text-text-primary">
                     Descrição sugerida
@@ -205,6 +286,60 @@ export function AiApprovalPanel({
                     dangerouslySetInnerHTML={{ __html: item.suggested_description }}
                   />
                 </details>
+              )}
+
+              {tab === 'seo' && (
+                <div className="mt-2 space-y-2 rounded-lg border border-border-color bg-bg-base px-3 py-2">
+                  {tagsOf(item).length > 0 && (
+                    <p className="text-xs font-semibold text-text-primary">
+                      Tags:{' '}
+                      <span className="font-normal text-text-muted">{tagsOf(item).join(', ')}</span>
+                    </p>
+                  )}
+                  {item.suggested_meta_description && (
+                    <p className="text-xs font-semibold text-text-primary">
+                      Meta description:{' '}
+                      <span className="font-normal text-text-muted">{item.suggested_meta_description}</span>
+                    </p>
+                  )}
+                  {item.suggested_slug && (
+                    <p className="text-xs font-semibold text-text-primary">
+                      Slug: <span className="font-normal text-text-muted">/{item.suggested_slug}</span>
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {tab === 'name' && item.suggested_name && (
+                <div className="mt-2 rounded-lg border border-border-color bg-bg-base px-3 py-2">
+                  <p className="text-xs font-semibold text-text-primary">
+                    Nome sugerido: <span className="font-normal text-text-muted">{item.suggested_name}</span>
+                  </p>
+                  {item.name_justification && (
+                    <p className="mt-0.5 text-xs text-text-muted">{item.name_justification}</p>
+                  )}
+                </div>
+              )}
+
+              {tab === 'attributes' && (
+                <div className="mt-2 rounded-lg border border-border-color bg-bg-base px-3 py-2">
+                  <p className="text-xs font-semibold text-text-primary">
+                    Atributos sugeridos:{' '}
+                    <span className="font-normal text-text-muted">
+                      {[
+                        item.suggested_weight ? `peso ${item.suggested_weight}g` : null,
+                        item.suggested_dimensions ? `dimensões ${item.suggested_dimensions}mm` : null,
+                        item.suggested_brand ? `marca ${item.suggested_brand}` : null,
+                        item.suggested_ean ? `EAN ${item.suggested_ean}` : 'EAN não sugerido (não inventado)',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </p>
+                  {item.attributes_justification && (
+                    <p className="mt-0.5 text-xs text-text-muted">{item.attributes_justification}</p>
+                  )}
+                </div>
               )}
             </div>
 

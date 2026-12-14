@@ -93,6 +93,56 @@ export interface FragileProductInput {
   hasImage: boolean;
 }
 
+const seoResponseSchema = z.object({
+  tags: z.array(z.string()).optional().nullable(),
+  metaDescription: z.string().optional().nullable(),
+  slug: z.string().optional().nullable(),
+});
+
+const nameResponseSchema = z.object({
+  suggestedName: z.string().optional().nullable(),
+  justification: z.string().optional().nullable(),
+});
+
+const attributesResponseSchema = z.object({
+  weight: z.number().optional().nullable(),
+  dimensions: z.string().optional().nullable(),
+  brand: z.string().optional().nullable(),
+  ean: z.string().optional().nullable(),
+  justification: z.string().optional().nullable(),
+});
+
+export interface SeoMetadata {
+  tags: string[];
+  metaDescription: string | null;
+  slug: string | null;
+}
+
+export interface NameSuggestion {
+  suggestedName: string | null;
+  justification: string;
+}
+
+export interface MissingAttributes {
+  weight: number | null;
+  dimensions: string | null;
+  brand: string | null;
+  /** Nunca inventado — null quando o modelo não tem fonte confiável. */
+  ean: string | null;
+  justification: string;
+}
+
+/** URL-friendly: minúsculo, hífens, sem acentos. */
+function normalizeSlug(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120);
+}
+
 const DESCRIPTION_ALLOWED_TAGS = ['p', 'ul', 'ol', 'li', 'strong', 'em', 'b', 'i', 'br', 'h3'];
 
 function stripCodeFences(text: string): string {
@@ -179,6 +229,114 @@ export class GeminiEnrichmentService {
    * Score de descarte: o cadastro parece produto real ou teste/erro?
    * A IA só classifica — arquivar continua decisão do operador.
    */
+  /** SEO da Nuvemshop: 5–8 tags, meta description com CTA e slug sem acento. */
+  async generateSeoMetadata(
+    productName: string,
+    brand: string | null,
+    description: string | null,
+    category: string | null
+  ): Promise<SeoMetadata> {
+    const text = await this.resolvedClient().generate(
+      `Você é um especialista em SEO de e-commerce (Nuvemshop), em pt-BR.\n` +
+        `Produto: ${productName}\nMarca: ${brand?.trim() || 'não informada'}\n` +
+        `Categoria: ${category?.trim() || 'não informada'}\n` +
+        `Descrição: ${description?.trim().slice(0, 500) || '(vazia)'}\n` +
+        `Responda APENAS um JSON: {"tags":["..."],"metaDescription":"...","slug":"..."}.\n` +
+        `Regras: tags = 5 a 8 palavras-chave relevantes (ex: "analisador de energia", "medidor trifásico"); ` +
+        `metaDescription = 120 a 155 caracteres com call-to-action; ` +
+        `slug = minúsculo, hífens, sem acentos (ex: "analisador-energia-carlo-gavazzi-em210").`,
+      { json: true }
+    );
+    const parsed = parseJson(text, seoResponseSchema);
+    const tags = (parsed.tags ?? [])
+      .map((tag) => String(tag).trim())
+      .filter((tag) => tag.length > 0)
+      .slice(0, 8);
+    const metaDescription = (parsed.metaDescription ?? '').trim() || null;
+    const slug = parsed.slug ? normalizeSlug(parsed.slug) : null;
+    return { tags, metaDescription, slug };
+  }
+
+  /**
+   * Padrão "[Tipo] [Marca] [Modelo/Código] [Especificação]". O SKU NUNCA vai no
+   * nome — se a IA devolver o SKU embutido, ele é removido aqui.
+   */
+  async standardizeProductName(
+    currentName: string,
+    brand: string | null,
+    sku: string | null
+  ): Promise<NameSuggestion> {
+    const text = await this.resolvedClient().generate(
+      `Padronize o nome deste produto de e-commerce, em pt-BR.\n` +
+        `Nome atual: "${currentName}"\nMarca: "${brand?.trim() || 'não informada'}"\nSKU: "${sku?.trim() || ''}"\n` +
+        `Formato padrão: "[Tipo de Produto] [Marca] [Modelo/Código] [Especificação Principal]" ` +
+        `(ex: "Analisador de Energia Carlo Gavazzi EM210 5A RS485").\n` +
+        `Se o nome atual já estiver bom (30-120 caracteres, com marca e tipo), responda com o próprio nome e ` +
+        `justification "Nome já está padronizado". Se o nome for apenas um SKU/código, gere um nome completo.\n` +
+        `NUNCA inclua o SKU no nome sugerido — ele já tem campo próprio no cadastro.\n` +
+        `Responda APENAS um JSON: {"suggestedName":"...","justification":"..."}.`,
+      { json: true }
+    );
+    const parsed = parseJson(text, nameResponseSchema);
+    let suggestedName = (parsed.suggestedName ?? '').trim() || null;
+    const skuTrim = sku?.trim() ?? '';
+    if (suggestedName && skuTrim.length >= 4) {
+      // Defesa: se a IA embutiu o SKU no nome, remove a ocorrência exata.
+      const cleaned = suggestedName.replace(skuTrim, '').replace(/\s{2,}/g, ' ').trim();
+      if (cleaned.length >= 3) suggestedName = cleaned;
+    }
+    return {
+      suggestedName,
+      justification: (parsed.justification ?? '').trim(),
+    };
+  }
+
+  /**
+   * Preenche peso (g), dimensões ("LxAxP" mm), marca e EAN quando faltam.
+   * O EAN é null-safe: sem fonte confiável, a IA devolve null e o serviço
+   * descarta qualquer valor que não seja 8/13/14 dígitos.
+   */
+  async suggestMissingAttributes(
+    productName: string,
+    currentSnapshot: {
+      weight?: number | null;
+      dimensions?: string | null;
+      brand?: string | null;
+      ean?: string | null;
+    }
+  ): Promise<MissingAttributes> {
+    const text = await this.resolvedClient().generate(
+      `Preencha atributos técnicos faltantes deste produto, usando conhecimento do modelo.\n` +
+        `Produto: "${productName}"\n` +
+        `Atributos já cadastrados (NÃO repita): peso=${currentSnapshot.weight ?? '(vazio)'}g, ` +
+        `dimensões=${currentSnapshot.dimensions ?? '(vazio)'}, marca=${currentSnapshot.brand ?? '(vazio)'}, ` +
+        `ean=${currentSnapshot.ean ?? '(vazio)'}\n` +
+        `Responda APENAS um JSON: {"weight":<gramas|null>,"dimensions":"<LxAxP mm|null>","brand":"<marca|null>","ean":"<EAN|null>","justification":"<motivo>"}.\n` +
+        `Regras: weight em gramas; dimensions no formato "100x50x25" (mm); ` +
+        `NUNCA invente um EAN — se não souber o código real, responda "ean":null e justifique.`,
+      { json: true }
+    );
+    const parsed = parseJson(text, attributesResponseSchema);
+    const weight =
+      typeof parsed.weight === 'number' && Number.isFinite(parsed.weight) && parsed.weight > 0
+        ? Math.round(parsed.weight)
+        : null;
+    const dimensions =
+      parsed.dimensions && /^\d{1,4}\s*[x×]\s*\d{1,4}\s*[x×]\s*\d{1,4}$/i.test(parsed.dimensions.trim())
+        ? parsed.dimensions.trim()
+        : null;
+    const brand = (parsed.brand ?? '').trim() || null;
+    const eanDigits = (parsed.ean ?? '').replace(/\D/g, '');
+    const ean = [8, 12, 13, 14].includes(eanDigits.length) ? eanDigits : null;
+    return {
+      weight,
+      dimensions,
+      brand,
+      ean,
+      justification: (parsed.justification ?? '').trim(),
+    };
+  }
+
   async classifyFragile(product: FragileProductInput): Promise<FragileVerdict> {
     const text = await this.resolvedClient().generate(
       `Analise este cadastro de produto e decida se ele parece um produto real ou um cadastro de teste/erro.\n` +

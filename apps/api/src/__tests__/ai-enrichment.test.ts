@@ -182,6 +182,19 @@ describe('fila e rotas de enriquecimento por IA', () => {
     suggestNcm: async () => ({ ncm: '85362000', justification: 'Protetor de surtos' }),
     generateRichDescription: async () => '<p>Descrição rica</p>',
     detectDuplicate: async () => ({ duplicate: false, justification: '' }),
+    generateSeoMetadata: async () => ({
+      tags: ['protetor de surto', 'dps 150v'],
+      metaDescription: 'Protetor contra surtos DPS 150V. Proteja sua instalação — compre já!',
+      slug: 'protetor-surtos-dps-150v',
+    }),
+    standardizeProductName: async () => ({ suggestedName: 'Protetor Contra Surtos DPS 150V', justification: 'Padronizado' }),
+    suggestMissingAttributes: async () => ({
+      weight: 500,
+      dimensions: '100x50x25',
+      brand: 'JH',
+      ean: null,
+      justification: 'EAN não encontrado com segurança',
+    }),
   };
 
   beforeAll(async () => {
@@ -255,13 +268,37 @@ describe('fila e rotas de enriquecimento por IA', () => {
     expect(again.suggestionId).toBe(result.suggestionId);
   });
 
-  it('produto completo não gera sugestão nem chama a IA', async () => {
-    const productId = await insertProduct({ erpId: '911', sku: 'JOB-2', ncm: '12345678', description: '<p>ok</p>' });
-    let called = 0;
-    const spy = { ...fakeService, suggestNcm: async () => { called += 1; return { ncm: '1', justification: '' }; } };
+  it('produto completo não gera sugestão: só a avaliação do nome é chamada', async () => {
+    const productId = await insertProduct({
+      erpId: '911', sku: 'JOB-2', name: 'Protetor Contra Surtos DPS 150V',
+      ncm: '12345678', description: '<p>ok</p>', brand: 'JH',
+    });
+    await query(
+      `UPDATE master_products
+       SET keywords = '{dps,protetor}', meta_description = 'Protetor contra surtos com especificação completa',
+           seo_slug = 'protetor-dps-150v'
+       WHERE id = $1`,
+      [productId]
+    );
+    await query(
+      `INSERT INTO product_variants (master_product_id, erp_sku, is_default, price, stock, net_weight, width, height, depth, ean, ean_status)
+       VALUES ($1, 'JOB-2', true, 10, 5, 500, 100, 50, 25, '7891234567890', 'valid')`,
+      [productId]
+    );
+    const calls: Record<string, number> = {};
+    const spy = Object.fromEntries(
+      Object.entries(fakeService).map(([key, fn]) => [
+        key,
+        async (...args: unknown[]) => {
+          calls[key] = (calls[key] ?? 0) + 1;
+          return (fn as (...a: unknown[]) => unknown)(...args);
+        },
+      ])
+    );
     const result = await processAiEnrichmentJob(productId, spy as never);
     expect(result.suggested).toBe(false);
-    expect(called).toBe(0);
+    // O nome é sempre avaliado; quando já está padronizado, nada é sugerido.
+    expect(calls).toEqual({ standardizeProductName: 1 });
   });
 
   it('rota de lote enfileira os candidatos e exige admin', async () => {
@@ -286,9 +323,18 @@ describe('fila e rotas de enriquecimento por IA', () => {
       .set('Cookie', cookies.get('admin')!);
     expect(res.status).toBe(200);
     expect(erpCalls.length).toBe(before + 1);
-    expect(erpCalls[erpCalls.length - 1]).toEqual({
+    expect(erpCalls[erpCalls.length - 1]).toMatchObject({
       erpId: '920',
-      data: { ncm: '85362000', description: '<p>Descrição rica</p>' },
+      data: {
+        ncm: '85362000',
+        description: '<p>Descrição rica</p>',
+        title: 'Protetor Contra Surtos DPS 150V',
+        tags: ['protetor de surto', 'dps 150v'],
+        slug: 'protetor-surtos-dps-150v',
+        weight: 500,
+        dimensions: '100x50x25',
+        brand: 'JH',
+      },
     });
 
     const mirror = await query<{ ncm: string; ncm_status: string; description: string; status: string }>(

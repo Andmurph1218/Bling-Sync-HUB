@@ -42,6 +42,7 @@ import * as m040 from './migrations/1729080000040_ai-enrichment-suggestions.js';
 import * as m041 from './migrations/1729080000041_catalog-saneamento.js';
 import * as m042 from './migrations/1729080000042_dead-letters-dismissed.js';
 import * as m043 from './migrations/1729080000043_pilot-runs.js';
+import * as m044 from './migrations/1729080000044_ai-suggestion-fields.js';
 
 export interface MigrationStep {
   id: number;
@@ -94,6 +95,7 @@ export const ALL_MIGRATIONS: MigrationStep[] = [
   { id: 41, name: '1729080000041_catalog-saneamento', upSql: m041.UP_SQL, downSql: m041.DOWN_SQL },
   { id: 42, name: '1729080000042_dead-letters-dismissed', upSql: m042.UP_SQL, downSql: m042.DOWN_SQL },
   { id: 43, name: '1729080000043_pilot-runs', upSql: m043.UP_SQL, downSql: m043.DOWN_SQL },
+  { id: 44, name: '1729080000044_ai-suggestion-fields', upSql: m044.UP_SQL, downSql: m044.DOWN_SQL },
 ];
 
 /**

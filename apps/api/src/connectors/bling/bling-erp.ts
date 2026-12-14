@@ -50,6 +50,17 @@ export interface ErpProductUpdateInput {
   ncm?: string;
   /** 'A' ativo / 'I' inativo no Bling. Só vai quando o admin pede explicitamente. */
   status?: 'A' | 'I';
+  /** SEO: tags/keywords do produto. */
+  tags?: string[];
+  metaDescription?: string;
+  slug?: string;
+  /** Peso líquido em gramas. */
+  weight?: number;
+  /** "LxAxP" em mm (ex: "100x50x25"). */
+  dimensions?: string;
+  brand?: string;
+  /** GTIN/EAN — só via aprovação explícita; a IA nunca inventa. */
+  ean?: string;
 }
 
 export interface BlingCatalogReader {
@@ -574,6 +585,18 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
     if (data.description?.trim()) body.descricao = data.description;
     if (data.ncm?.trim()) body.tributacao = { ncm: data.ncm.replace(/\D/g, '').slice(0, 8) };
     if (data.status === 'A' || data.status === 'I') body.situacao = data.status;
+    const seo: Record<string, unknown> = {};
+    if (data.tags && data.tags.length > 0) seo.tags = data.tags.map((tag) => tag.trim()).filter(Boolean);
+    if (data.metaDescription?.trim()) seo.metaDescription = data.metaDescription.trim();
+    if (data.slug?.trim()) seo.slug = data.slug.trim();
+    if (Object.keys(seo).length > 0) body.seo = seo;
+    if (typeof data.weight === 'number' && data.weight > 0) body.pesoLiquido = data.weight / 1000;
+    const dims = data.dimensions?.match(/^(\d{1,4})\s*[x×]\s*(\d{1,4})\s*[x×]\s*(\d{1,4})$/);
+    if (dims) body.dimensoes = { largura: Number(dims[1]) / 10, altura: Number(dims[2]) / 10, profundidade: Number(dims[3]) / 10 };
+    if (data.brand?.trim()) body.marca = data.brand.trim();
+    const ean = data.ean?.replace(/\D/g, '') ?? '';
+    if ([8, 12, 13, 14].includes(ean.length)) body.gtin = ean;
+    if (Object.keys(body).length === 0) return;
     const path = `/produtos/${encodeURIComponent(externalId)}`;
     const res = await this.call<unknown>('PATCH', path, body);
     if (res.status >= 400) throw new ErpRejectedError(blingRejectionMessage(res.data, res.status));
@@ -750,7 +773,19 @@ export class BlingErpConnector implements ErpConnector {
   /** Escrita parcial no cadastro do ERP. Sem campos úteis, não gasta cota. */
   async updateProductData(erpId: string, data: ErpProductUpdateInput): Promise<void> {
     if (!this.reader.update) throw new ErpRejectedError('Este conector de ERP não aceita escrita de cadastro.');
-    if (!data.title?.trim() && !data.description?.trim() && !data.ncm?.trim() && !data.status) return;
+    const hasField =
+      data.title?.trim() ||
+      data.description?.trim() ||
+      data.ncm?.trim() ||
+      data.status ||
+      (data.tags?.length ?? 0) > 0 ||
+      data.metaDescription?.trim() ||
+      data.slug?.trim() ||
+      (data.weight ?? 0) > 0 ||
+      data.dimensions?.trim() ||
+      data.brand?.trim() ||
+      data.ean?.trim();
+    if (!hasField) return;
     await this.reader.update(erpId, data);
   }
 

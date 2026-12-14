@@ -235,15 +235,36 @@ export async function processAiEnrichmentJob(
     brand: string | null;
     category: string | null;
     ncm: string | null;
+    erp_sku: string | null;
+    keywords: string[] | null;
+    meta_description: string | null;
+    seo_slug: string | null;
   }>(
-    `SELECT id::text AS id, name, description, brand, category, ncm
-     FROM master_products
-     WHERE id = $1 AND catalog_status = 'active' AND archived_at IS NULL
+    `SELECT mp.id::text AS id, mp.name, mp.description, mp.brand, mp.category, mp.ncm,
+            mp.erp_sku, mp.keywords, mp.meta_description, mp.seo_slug
+     FROM master_products mp
+     WHERE mp.id = $1 AND mp.catalog_status = 'active' AND mp.archived_at IS NULL
      LIMIT 1`,
     [productId]
   );
-  const product = rows.rows[0];
-  if (!product) return { suggested: false, suggestionId: null };
+  const productRow = rows.rows[0];
+  if (!productRow) return { suggested: false, suggestionId: null };
+
+  const variant = await query<{
+    weight: number | null;
+    width: number | null;
+    height: number | null;
+    depth: number | null;
+    ean: string | null;
+  }>(
+    `SELECT net_weight AS weight, width, height, depth, ean
+     FROM product_variants
+     WHERE master_product_id = $1 AND variant_status <> 'discontinued'
+     ORDER BY is_default DESC, erp_sku ASC
+     LIMIT 1`,
+    [productId]
+  );
+  const product = { ...productRow, ...(variant.rows[0] ?? { weight: null, width: null, height: null, depth: null, ean: null }) };
 
   const pending = await query<{ id: string }>(
     `SELECT id::text AS id FROM ai_enrichment_suggestions
@@ -266,14 +287,74 @@ export async function processAiEnrichmentJob(
     suggestedDescription = await service.generateRichDescription(name, product.brand, product.category);
   }
 
-  if (!suggestedNcm && !suggestedDescription?.trim()) return { suggested: false, suggestionId: null };
+  // SEO: só gera quando tags, meta description e slug estiverem todos vazios.
+  let seo: { tags: string[]; metaDescription: string | null; slug: string | null } | null = null;
+  const hasSeo =
+    (product.keywords?.length ?? 0) > 0 &&
+    (product.meta_description?.trim().length ?? 0) >= 30 &&
+    (product.seo_slug?.trim().length ?? 0) >= 5;
+  if (!hasSeo) {
+    seo = await service.generateSeoMetadata(name, product.brand, product.description, product.category);
+  }
+
+  // Nome padronizado — sempre avalia; a IA devolve o próprio nome quando já está bom.
+  const nameSuggestion = await service.standardizeProductName(name, product.brand, product.erp_sku);
+  const suggestedName =
+    nameSuggestion.suggestedName && nameSuggestion.suggestedName !== name ? nameSuggestion.suggestedName : null;
+
+  // Atributos técnicos: só chama se algo estiver faltando.
+  let attributes: Awaited<ReturnType<GeminiEnrichmentService['suggestMissingAttributes']>> | null = null;
+  const missingWeight = !product.weight || product.weight <= 0;
+  const missingDims =
+    !product.width || product.width <= 0 || !product.height || product.height <= 0 || !product.depth || product.depth <= 0;
+  const missingBrand = !product.brand?.trim();
+  const missingEan = !product.ean?.trim();
+  if (missingWeight || missingDims || missingBrand || missingEan) {
+    attributes = await service.suggestMissingAttributes(name, {
+      weight: product.weight,
+      dimensions:
+        !missingDims && product.width && product.height && product.depth
+          ? `${product.width}x${product.height}x${product.depth}`
+          : null,
+      brand: product.brand,
+      ean: product.ean,
+    });
+  }
+
+  const hasContent =
+    suggestedNcm ||
+    suggestedDescription?.trim() ||
+    suggestedName ||
+    (seo && (seo.tags.length > 0 || seo.metaDescription || seo.slug)) ||
+    (attributes && (attributes.weight || attributes.dimensions || attributes.brand || attributes.ean));
+  if (!hasContent) return { suggested: false, suggestionId: null };
 
   const inserted = await query<{ id: string }>(
     `INSERT INTO ai_enrichment_suggestions (
-       product_id, suggested_ncm, ncm_justification, suggested_description, model, status
-     ) VALUES ($1, $2, $3, $4, $5, 'pending')
+       product_id, suggested_ncm, ncm_justification, suggested_description,
+       suggested_name, name_justification,
+       suggested_tags, suggested_meta_description, suggested_slug,
+       suggested_weight, suggested_dimensions, suggested_brand, suggested_ean,
+       attributes_justification, model, status
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending')
      RETURNING id::text AS id`,
-    [productId, suggestedNcm, ncmJustification, suggestedDescription, env.GEMINI_MODEL]
+    [
+      productId,
+      suggestedNcm,
+      ncmJustification,
+      suggestedDescription,
+      suggestedName,
+      suggestedName ? nameSuggestion.justification : null,
+      seo && seo.tags.length > 0 ? JSON.stringify(seo.tags) : null,
+      seo?.metaDescription ?? null,
+      seo?.slug ?? null,
+      attributes?.weight ?? null,
+      attributes?.dimensions ?? null,
+      attributes?.brand ?? null,
+      attributes?.ean ?? null,
+      attributes?.justification ?? null,
+      env.GEMINI_MODEL,
+    ]
   );
   return { suggested: true, suggestionId: inserted.rows[0]?.id ?? null };
 }
