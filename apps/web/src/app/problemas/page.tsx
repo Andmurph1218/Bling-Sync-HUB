@@ -166,6 +166,8 @@ export default function ProblemasPage() {
   const [queueAction, setQueueAction] = useState<string | null>(null);
   const [, setAiPending] = useState<AiSuggestion[]>([]);
   const [aiBusy, setAiBusy] = useState(false);
+  const [aiConfirmOpen, setAiConfirmOpen] = useState(false);
+  const [aiQueue, setAiQueue] = useState<{ waiting: number; active: number; failed: number } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -384,7 +386,33 @@ export default function ProblemasPage() {
     }
   };
 
+  const pollAiQueue = useCallback(async () => {
+    try {
+      const health = await apiFetch<{
+        available: boolean;
+        counts: Record<string, number>;
+      }>('/api/admin/ai/queue-health');
+      if (health.available) {
+        const counts = health.counts ?? {};
+        setAiQueue({
+          waiting: counts.waiting ?? 0,
+          active: counts.active ?? 0,
+          failed: counts.failed ?? 0,
+        });
+      }
+    } catch {
+      // Sem permissão ou Redis fora — a barra simplesmente não aparece.
+    }
+  }, []);
+
+  useEffect(() => {
+    void pollAiQueue();
+    const timer = setInterval(() => void pollAiQueue(), 15_000);
+    return () => clearInterval(timer);
+  }, [pollAiQueue]);
+
   const startAiBatch = async () => {
+    setAiConfirmOpen(false);
     setAiBusy(true);
     setNotice(null);
     try {
@@ -393,6 +421,7 @@ export default function ProblemasPage() {
         `${result.queued.toLocaleString('pt-BR')} produtos enviados para a IA (NCM, descrição, SEO, nome e atributos).`
       );
       selectFilter('aprovacao-ia');
+      void pollAiQueue();
     } catch {
       setNotice('Não foi possível enviar o lote para a IA.');
     } finally {
@@ -418,12 +447,12 @@ export default function ProblemasPage() {
           {canSyncErp && (
             <button
               type="button"
-              onClick={() => void startAiBatch()}
+              onClick={() => setAiConfirmOpen(true)}
               disabled={aiBusy}
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
             >
               <Sparkles className={`h-3.5 w-3.5 ${aiBusy ? 'animate-pulse' : ''}`} />
-              Enriquecer com IA (Lote 500)
+              Enriquecer com IA (Lote 5000)
             </button>
           )}
           <button
@@ -436,6 +465,23 @@ export default function ProblemasPage() {
           </button>
         </div>
       </header>
+
+      {aiQueue && (aiQueue.waiting > 0 || aiQueue.active > 0) && (
+        <div className="mt-4 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-4 py-3" role="status">
+          <div className="flex items-center justify-between text-sm">
+            <span className="font-semibold text-text-primary">
+              IA processando: {(aiQueue.active + aiQueue.waiting).toLocaleString('pt-BR')} na fila
+            </span>
+            <span className="text-xs text-text-muted">
+              {aiQueue.active.toLocaleString('pt-BR')} em andamento · {aiQueue.waiting.toLocaleString('pt-BR')} aguardando
+              {aiQueue.failed > 0 && ` · ${aiQueue.failed.toLocaleString('pt-BR')} com falha`}
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-bg-base dark:bg-white/[0.07]">
+            <div className="h-full animate-pulse rounded-full bg-indigo-600 dark:bg-[#9d8fff]" style={{ width: '100%' }} />
+          </div>
+        </div>
+      )}
 
       {importFilter && (
         <p className="mt-4 rounded-lg border border-border-color bg-bg-surface px-3 py-2 text-sm text-text-muted">
@@ -710,6 +756,48 @@ export default function ProblemasPage() {
       )}
 
       {drawer && <ProblemLogDrawer itemId={drawer.itemId} group={drawer.group} onClose={() => setDrawer(null)} />}
+      {aiConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="ai-batch-modal-title">
+          <div className="w-full max-w-md rounded-2xl border border-border-color bg-bg-surface p-6 shadow-xl">
+            <h2 id="ai-batch-modal-title" className="text-lg font-bold text-text-primary">
+              Iniciar Enriquecimento em Massa
+            </h2>
+            <ul className="mt-4 space-y-2 text-sm text-text-muted">
+              <li>
+                <span className="font-semibold text-text-primary">Até 5.000 produtos</span> serão processados
+                (NCM, descrição, SEO, nome padronizado e atributos).
+              </li>
+              <li>
+                Custo estimado: <span className="font-semibold text-text-primary">~US$ 1,50</span>
+                {' '}(5.000 × ~4 chamadas × US$ 0,00007).
+              </li>
+              <li>
+                Tempo estimado: <span className="font-semibold text-text-primary">~2 a 4 horas</span>
+                {' '}(worker a 5 jobs/s; depende do throughput do Gemini).
+              </li>
+              <li>Nada é gravado no Bling automaticamente — cada sugestão exige aprovação humana.</li>
+            </ul>
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAiConfirmOpen(false)}
+                className="rounded-lg border border-border-color px-4 py-2 text-xs font-semibold text-text-primary"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void startAiBatch()}
+                disabled={aiBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Confirmar e Iniciar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

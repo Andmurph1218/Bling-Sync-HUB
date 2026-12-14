@@ -65,7 +65,7 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
         status: 'pending', created_at: '2026-12-13T10:00:00Z',
       }],
     };
-    else if (path === '/api/admin/ai/enrich-test-batch') data = { accepted: true, queued: 50 };
+    else if (path === '/api/admin/ai/enrich-batch-catalog') data = { accepted: true, queued: 5000 };
     else if (path === '/api/admin/ai/saneamento') data = {
       duplicates: [{
         alert_id: 'a1', product_id: 'pa', erp_id: '100', name: 'Protetor ATL-389 150V', erp_sku: 'ATL-389',
@@ -452,14 +452,17 @@ test('catálogo filtros: links legados de completude continuam filtráveis e lim
   await expect(page).not.toHaveURL(/sku=/);
 });
 
-test('problemas: lote de IA envia 50 produtos e painel aprova e rejeita sugestões', async ({ page }) => {
+test('problemas: lote de IA envia 5.000 produtos e painel aprova e rejeita sugestões', async ({ page }) => {
   await fixtures(page, 'light');
   await page.goto(`${base}/problemas`);
 
-  const enqueue = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/ai/enrich-test-batch' && req.method() === 'POST');
-  await page.getByRole('button', { name: 'Enriquecer com IA (Lote Teste)', exact: true }).click();
+  const enqueue = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/ai/enrich-batch-catalog' && req.method() === 'POST');
+  await page.getByRole('button', { name: 'Enriquecer com IA (Lote 5000)', exact: true }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await expect(page.getByText(/US\$ 1,50/)).toBeVisible();
+  await page.getByRole('button', { name: 'Confirmar e Iniciar', exact: true }).click();
   await enqueue;
-  await expect(page.getByRole('status').filter({ hasText: '50 produtos enviados para a IA' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: '5.000 produtos enviados para a IA' })).toBeVisible();
 
   await expect(page.getByText('NCM sugerido:')).toBeVisible();
   await expect(page.getByText('85362000')).toBeVisible();

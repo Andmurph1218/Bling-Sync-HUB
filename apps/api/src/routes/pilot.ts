@@ -1,6 +1,6 @@
 import { NextFunction, Request, Response, Router } from 'express';
 import { requireRole } from '../auth/middleware.js';
-import { getGoLiveStatus, PilotError, startPilot, stopPilot } from '../services/pilot.service.js';
+import { expandPilot, getGoLiveStatus, PilotError, startPilot, stopPilot } from '../services/pilot.service.js';
 
 export const pilotRouter = Router();
 const reader = requireRole('admin', 'operator');
@@ -29,6 +29,21 @@ pilotRouter.post('/api/admin/pilot/start', admin, async (req: Request, res: Resp
   } catch (error) {
     if (error instanceof PilotError) {
       res.status(error.code === 'already_running' ? 409 : 422).json({ error: error.code, message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+/** POST /api/admin/pilot/expand — adiciona SKUs elegíveis à allowlist do piloto ativo. */
+pilotRouter.post('/api/admin/pilot/expand', admin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = (req.body ?? {}) as { limit?: unknown };
+    const limit = typeof body.limit === 'number' && Number.isFinite(body.limit) ? body.limit : undefined;
+    res.status(200).json(await expandPilot(limit));
+  } catch (error) {
+    if (error instanceof PilotError) {
+      res.status(error.code === 'not_running' ? 409 : 422).json({ error: error.code, message: error.message });
       return;
     }
     next(error);

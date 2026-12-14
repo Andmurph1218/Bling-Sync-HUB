@@ -186,7 +186,7 @@ export async function selectPilotSkus(limit = 10): Promise<PilotSku[]> {
 export class PilotError extends Error {
   constructor(
     message: string,
-    readonly code: 'gates_not_met' | 'no_skus' | 'already_running'
+    readonly code: 'gates_not_met' | 'no_skus' | 'already_running' | 'not_running'
   ) {
     super(message);
   }
@@ -234,6 +234,30 @@ export async function startPilot(
   );
   logger.info('Piloto de 48h iniciado', { skus, startedBy });
   return { skus, startedAt: new Date(run.rows[0].started_at).toISOString() };
+}
+
+/**
+ * Expande a allowlist do piloto em andamento: une os SKUs atuais aos top-10
+ * elegíveis (checklist 100% + CRE > 70). Não desliga nada — só amplia.
+ */
+export async function expandPilot(
+  limit = 10
+): Promise<{ skus: string[]; added: string[] }> {
+  const status = await getGoLiveStatus();
+  if (!status.pilot.active) {
+    throw new PilotError('Nenhum piloto em andamento para expandir.', 'not_running');
+  }
+  const current = new Set(status.pilot.skus);
+  const candidates = (await selectPilotSkus(Math.max(1, Math.min(50, Math.floor(limit))))).map((row) => row.erp_sku);
+  const added = candidates.filter((sku) => !current.has(sku));
+  if (added.length === 0) {
+    throw new PilotError('Nenhum SKU novo elegível (checklist 100% + CRE > 70) para expandir.', 'no_skus');
+  }
+  const merged = [...current, ...added];
+  persistEnvVar('LIVE_PUBLISH_ALLOWLIST', merged.join(','));
+  await query(`UPDATE pilot_runs SET skus = $1::jsonb WHERE status = 'active'`, [JSON.stringify(merged)]);
+  logger.info('Piloto expandido', { added, total: merged.length });
+  return { skus: merged, added };
 }
 
 export async function stopPilot(): Promise<{ stopped: boolean }> {

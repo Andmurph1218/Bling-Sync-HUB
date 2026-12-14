@@ -307,6 +307,31 @@ export default function HomePage() {
     }
   };
 
+  const expandPilot = async () => {
+    setPilotBusy(true);
+    const id = `toast-${Date.now()}`;
+    try {
+      const result = await apiFetch<{ skus: string[]; added: string[] }>('/api/admin/pilot/expand', { method: 'POST' });
+      setToasts((current) => [
+        ...current,
+        {
+          id,
+          variant: 'success',
+          title: `Piloto expandido: +${result.added.length} SKUs`,
+          body: `${result.skus.length} SKUs na allowlist: ${result.added.join(', ')}`,
+        },
+      ]);
+      setGoLive(await apiFetch<GoLiveStatus>('/api/pilot/status'));
+    } catch (error) {
+      setToasts((current) => [
+        ...current,
+        { id, variant: 'warning', title: error instanceof Error ? error.message : 'Falha ao expandir o piloto' },
+      ]);
+    } finally {
+      setPilotBusy(false);
+    }
+  };
+
   const startReconcile = async () => {
     setSyncNotice(null);
     setReconciling(true);
@@ -668,7 +693,7 @@ export default function HomePage() {
                 <GoLiveItem
                   ok={goLive.gates.backlogOk}
                   label="Backlog de IA"
-                  detail={`${formatCount(goLive.ai.backlog)} por enriquecer (${goLive.ai.progressPct}%) · ${formatCount(goLive.ai.pendingSuggestions)} sugestões pendentes`}
+                  detail={`${formatCount(goLive.ai.backlog)} por enriquecer (${goLive.ai.progressPct}%) · ${formatCount(goLive.ai.pendingSuggestions)} sugestões pendentes · ~${Math.max(1, Math.ceil(goLive.ai.backlog / 10_000))}d a 10 mil/dia`}
                 />
                 <GoLiveItem ok={goLive.gates.saneamentoOk} label="Saneamento zerado" detail={`${goLive.saneamento.openDuplicates} duplicidades · ${goLive.saneamento.pendingFragile} frágeis`} />
                 <GoLiveItem ok={goLive.warehousesUnclassified === 0} label="Depósitos classificados" detail={`${goLive.warehousesUnclassified} sem classificação`} />
@@ -677,9 +702,20 @@ export default function HomePage() {
               </ul>
               <div className="mt-auto border-t border-border-color/60 pt-3 dark:border-white/[0.07]">
                 {goLive.pilot.active ? (
-                  <Button variant="secondary" className="w-full rounded-full" onClick={() => void togglePilot()} disabled={pilotBusy} aria-busy={pilotBusy}>
-                    Encerrar Piloto (desliga publicação real)
-                  </Button>
+                  <div className="space-y-2">
+                    <Button variant="secondary" className="w-full rounded-full" onClick={() => void togglePilot()} disabled={pilotBusy} aria-busy={pilotBusy}>
+                      Encerrar Piloto (desliga publicação real)
+                    </Button>
+                    {goLive.gates.backlogOk ? (
+                      <Button variant="primary" className="w-full rounded-full" onClick={() => void expandPilot()} disabled={pilotBusy} aria-busy={pilotBusy}>
+                        Expandir Piloto
+                      </Button>
+                    ) : (
+                      <p className="text-[11px] text-text-muted">
+                        Expansão liberada quando o backlog de IA cair abaixo de 10%.
+                      </p>
+                    )}
+                  </div>
                 ) : (
                   <>
                     <Button variant="primary" className="w-full rounded-full" onClick={() => void togglePilot()} disabled={pilotBusy || !goLive.canStartPilot} aria-busy={pilotBusy}>

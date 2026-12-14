@@ -186,6 +186,29 @@ describe('piloto de 48h — status de go-live e allowlist', () => {
     expect(run.rowCount).toBe(1);
   });
 
+  it('expand sem piloto ativo devolve 409; com piloto, mescla SKU novo na allowlist', async () => {
+    const idle = await request(app).post('/api/admin/pilot/expand').set('Cookie', cookies.get('admin')!).send({});
+    expect(idle.status).toBe(409);
+    expect(idle.body.error).toBe('not_running');
+
+    await request(app).post('/api/admin/pilot/start').set('Cookie', cookies.get('admin')!).send({ limit: 1, force: true });
+    // Sem SKU novo elegível → 422 (PILOT-1 já está na allowlist).
+    const none = await request(app).post('/api/admin/pilot/expand').set('Cookie', cookies.get('admin')!).send({});
+    expect(none.status).toBe(422);
+    expect(none.body.error).toBe('no_skus');
+
+    await insertReadyProduct('9011', 'PILOT-2', 88);
+    const res = await request(app).post('/api/admin/pilot/expand').set('Cookie', cookies.get('admin')!).send({});
+    expect(res.status).toBe(200);
+    expect(res.body.added).toContain('PILOT-2');
+    expect(res.body.skus).toContain('PILOT-1');
+    expect(res.body.skus).toContain('PILOT-2');
+    expect(process.env.LIVE_PUBLISH_ALLOWLIST).toContain('PILOT-2');
+    expect(fs.readFileSync(envFile, 'utf8')).toContain('PILOT-2');
+    const run = await query<{ skus: unknown }>(`SELECT skus FROM pilot_runs WHERE status='active'`);
+    expect(run.rows[0].skus).toContain('PILOT-2');
+  });
+
   it('operador não inicia o piloto', async () => {
     const res = await request(app).post('/api/admin/pilot/start').set('Cookie', cookies.get('operator')!).send({});
     expect(res.status).toBe(403);

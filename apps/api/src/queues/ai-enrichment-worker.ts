@@ -10,6 +10,11 @@ import { recordDeadLetter } from './dead-letters.js';
 export const AI_ENRICHMENT_QUEUE_NAME = 'ai-enrichment-queue';
 /** Espaçamento entre produtos: protege o Gemini e a cota do Bling na aprovação. */
 export const AI_ENRICHMENT_DELAY_MS = 2_000;
+/** Lote massivo: 5 jobs/s no worker (cada job pode fazer até ~4 chamadas ao Gemini). */
+export const AI_ENRICHMENT_WORKER_CONCURRENCY = 5;
+export const AI_ENRICHMENT_WORKER_LIMITER = { max: 5, duration: 1_000 };
+/** Enfileira em blocos para não escrever milhares de jobs no Redis de uma vez. */
+export const AI_ENRICHMENT_ENQUEUE_CHUNK = 100;
 
 /** 'enrich' usa productId; 'dedup' usa alertId; 'fragile' usa productId. */
 interface AiEnrichJob {
@@ -51,12 +56,22 @@ async function enqueueProduct(productId: string): Promise<void> {
 
 /**
  * Candidatos do lote: ativos, sem descrição OU sem NCM, e sem sugestão pendente.
+ * Prioridade: 1) vendendo (estoque e preço > 0), 2) categoria mapeada, 3) sem imagem.
  * Tudo local — a fila de IA não toca o ERP.
  */
 export async function selectAiEnrichmentCandidates(limit: number): Promise<string[]> {
   const rows = await query<{ id: string }>(
     `SELECT mp.id::text AS id
      FROM master_products mp
+     LEFT JOIN (
+       SELECT master_product_id,
+              bool_or(variant_status = 'active' AND COALESCE(price, 0) > 0 AND COALESCE(stock, 0) > 0) AS selling
+       FROM product_variants GROUP BY master_product_id
+     ) sv ON sv.master_product_id = mp.id
+     LEFT JOIN (
+       SELECT master_product_id, count(*) AS imgs
+       FROM product_images GROUP BY master_product_id
+     ) im ON im.master_product_id = mp.id
      WHERE mp.catalog_status = 'active'
        AND mp.archived_at IS NULL
        AND trim(mp.erp_id) <> ''
@@ -64,17 +79,33 @@ export async function selectAiEnrichmentCandidates(limit: number): Promise<strin
        AND mp.id NOT IN (
          SELECT product_id FROM ai_enrichment_suggestions WHERE status = 'pending'
        )
-     ORDER BY mp.erp_id ASC
+     ORDER BY
+       COALESCE(sv.selling, false) DESC,
+       (mp.hub_category_id IS NOT NULL) DESC,
+       (COALESCE(im.imgs, 0) = 0) DESC,
+       mp.erp_id ASC
      LIMIT $1`,
     [Math.max(1, Math.floor(limit))]
   );
   return rows.rows.map((row) => row.id);
 }
 
+/** Enfileira em blocos de 100 — protege o Redis/BullMQ de rajadas de milhares de jobs. */
+async function enqueueInChunks(productIds: string[]): Promise<void> {
+  for (let start = 0; start < productIds.length; start += AI_ENRICHMENT_ENQUEUE_CHUNK) {
+    const chunk = productIds.slice(start, start + AI_ENRICHMENT_ENQUEUE_CHUNK);
+    for (const productId of chunk) await enqueueProduct(productId);
+    logger.info('ia lote enfileirado em bloco', {
+      enqueued: Math.min(start + chunk.length, productIds.length),
+      total: productIds.length,
+    });
+  }
+}
+
 /** Enfileira até `AI_BATCH_SIZE` candidatos. Responde na hora; o Gemini roda no worker. */
 export async function enqueueAiTestBatch(): Promise<{ accepted: true; queued: number }> {
   const productIds = await selectAiEnrichmentCandidates(env.AI_BATCH_SIZE);
-  for (const productId of productIds) await enqueueProduct(productId);
+  await enqueueInChunks(productIds);
   return { accepted: true, queued: productIds.length };
 }
 
@@ -203,7 +234,7 @@ export async function enqueueUsefulBatch(): Promise<{ accepted: true; queued: nu
 }
 
 export const AUTO_ENRICH_SCHEDULER_ID = 'auto-enrich-daily';
-const AUTO_ENRICH_CRON = '0 3 * * *'; // 03:00 — deixa as sugestões prontas de manhã
+// Default '0 3,12 * * *' (03:00 e 12:00) — configurável via AUTO_ENRICH_CRON.
 
 /**
  * Agenda diária silenciosa (AUTO_ENRICH_DAILY=true): todo dia às 03:00 um job
@@ -215,9 +246,9 @@ export async function startAutoEnrichScheduler(): Promise<void> {
   await getAiQueue().add(
     'auto-enrich',
     {},
-    { jobId: AUTO_ENRICH_SCHEDULER_ID, repeat: { pattern: AUTO_ENRICH_CRON } }
+    { jobId: AUTO_ENRICH_SCHEDULER_ID, repeat: { pattern: env.AUTO_ENRICH_CRON } }
   );
-  logger.info('Enriquecimento diário agendado', { cron: AUTO_ENRICH_CRON, batch: env.AI_BATCH_SIZE });
+  logger.info('Enriquecimento diário agendado', { cron: env.AUTO_ENRICH_CRON, batch: env.AI_BATCH_SIZE });
 }
 
 /**
@@ -415,8 +446,8 @@ export function startAiEnrichmentWorker(): Worker<AiEnrichJob> {
     },
     {
       connection: redisConnection(),
-      concurrency: 1,
-      limiter: { max: 1, duration: AI_ENRICHMENT_DELAY_MS },
+      concurrency: AI_ENRICHMENT_WORKER_CONCURRENCY,
+      limiter: AI_ENRICHMENT_WORKER_LIMITER,
       lockDuration: 120_000,
     }
   );
