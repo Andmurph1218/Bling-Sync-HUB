@@ -167,6 +167,25 @@ describe('piloto de 48h — status de go-live e allowlist', () => {
     expect(res.body.error).toBe('gates_not_met');
   });
 
+  it('start com limit=1 e force ignora gates e seleciona só 1 SKU', async () => {
+    const fragileProduct = await insertProduct({ erpId: '9010', sku: 'FRAG-2' });
+    await query(
+      `INSERT INTO catalog_fragile_candidates (product_id, criteria_count, criteria, status) VALUES ($1, 3, '[]', 'pending')`,
+      [fragileProduct]
+    );
+    const res = await request(app)
+      .post('/api/admin/pilot/start')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ limit: 1, force: true });
+    expect(res.status).toBe(200);
+    expect(res.body.skus).toHaveLength(1);
+    expect(res.body.skus).toContain('PILOT-1');
+    expect(process.env.LIVE_PUBLISH_ALLOWLIST).toBe('PILOT-1');
+    const run = await query(`UPDATE pilot_runs SET status='stopped', stopped_at=now() WHERE status='active'`);
+    await query(`DELETE FROM catalog_fragile_candidates WHERE product_id = $1`, [fragileProduct]);
+    expect(run.rowCount).toBe(1);
+  });
+
   it('operador não inicia o piloto', async () => {
     const res = await request(app).post('/api/admin/pilot/start').set('Cookie', cookies.get('operator')!).send({});
     expect(res.status).toBe(403);

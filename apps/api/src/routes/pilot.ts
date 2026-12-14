@@ -22,7 +22,10 @@ pilotRouter.get('/api/pilot/status', reader, async (_req: Request, res: Response
 pilotRouter.post('/api/admin/pilot/start', admin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const startedBy = (req as Request & { user?: { email?: string } }).user?.email ?? null;
-    res.status(200).json(await startPilot(startedBy));
+    const body = (req.body ?? {}) as { limit?: unknown; force?: unknown };
+    const limit = typeof body.limit === 'number' && Number.isFinite(body.limit) ? body.limit : undefined;
+    const force = body.force === true;
+    res.status(200).json(await startPilot(startedBy, { limit, force }));
   } catch (error) {
     if (error instanceof PilotError) {
       res.status(error.code === 'already_running' ? 409 : 422).json({ error: error.code, message: error.message });

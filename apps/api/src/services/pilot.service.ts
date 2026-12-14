@@ -192,7 +192,18 @@ export class PilotError extends Error {
   }
 }
 
-export async function startPilot(startedBy: string | null): Promise<{ skus: string[]; startedAt: string }> {
+export interface StartPilotOptions {
+  /** Máximo de SKUs no piloto (1–10). Default 10. */
+  limit?: number;
+  /** Ignora os gates de backlog/saneamento/depósitos — decisão explícita do operador. */
+  force?: boolean;
+}
+
+export async function startPilot(
+  startedBy: string | null,
+  options: StartPilotOptions = {}
+): Promise<{ skus: string[]; startedAt: string }> {
+  const limit = Math.max(1, Math.min(10, Math.floor(options.limit ?? 10)));
   const status = await getGoLiveStatus();
   if (status.pilot.active) {
     throw new PilotError('Já existe um piloto em andamento.', 'already_running');
@@ -202,11 +213,14 @@ export async function startPilot(startedBy: string | null): Promise<{ skus: stri
     !status.gates.saneamentoOk && 'saneamento com pendências',
     !status.gates.warehousesOk && 'depósitos não classificados',
   ].filter(Boolean);
-  if (blockers.length > 0) {
+  if (blockers.length > 0 && !options.force) {
     throw new PilotError(`Pré-requisitos do piloto não atendidos: ${blockers.join(', ')}.`, 'gates_not_met');
   }
+  if (blockers.length > 0) {
+    logger.warn('Piloto iniciado com force: gates ignorados', { blockers, startedBy });
+  }
 
-  const skus = (await selectPilotSkus(10)).map((row) => row.erp_sku);
+  const skus = (await selectPilotSkus(limit)).map((row) => row.erp_sku);
   if (skus.length === 0) {
     throw new PilotError('Nenhum SKU com checklist 100% e CRE > 70 encontrado para o piloto.', 'no_skus');
   }
