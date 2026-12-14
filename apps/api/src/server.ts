@@ -9,7 +9,7 @@ import { startBatchWorker } from './catalog/batch-jobs.js';
 import { startImportWorker } from './catalog/import-jobs.js';
 import { startStuckPublishDetector } from './queues/stuck-publish.js';
 import { startDuplicateDetector } from './services/duplicate-detector.service.js';
-import { startAiEnrichmentWorker } from './queues/ai-enrichment-worker.js';
+import { startAiEnrichmentWorker, startAutoEnrichScheduler } from './queues/ai-enrichment-worker.js';
 
 const app = createApp();
 const host = process.env.HOST ?? '0.0.0.0';
@@ -23,6 +23,11 @@ if (process.env.VITEST !== 'true') {
   startBatchWorker();
   startImportWorker();
   startAiEnrichmentWorker();
+  void startAutoEnrichScheduler().catch((error: unknown) => {
+    logger.error('Falha ao agendar o enriquecimento diário', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
 }
 
 app.listen(env.PORT, host, () => {

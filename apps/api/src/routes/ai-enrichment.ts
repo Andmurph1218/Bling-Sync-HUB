@@ -206,6 +206,44 @@ aiEnrichmentRouter.post('/api/admin/ai/enrich-batch-catalog', admin, async (_req
   }
 });
 
+/** Backlog de enriquecimento: quantos ativos faltam NCM/descrição e sugestões aguardando aprovação. */
+aiEnrichmentRouter.get('/api/ai/backlog', reader, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rows = await query<{
+      total: number; missing_ncm: number; missing_description: number; backlog: number;
+    }>(
+      `SELECT count(*)::int AS total,
+              count(*) FILTER (WHERE mp.ncm IS NULL OR trim(mp.ncm) = '')::int AS missing_ncm,
+              count(*) FILTER (WHERE mp.description IS NULL OR trim(mp.description) = '')::int AS missing_description,
+              count(*) FILTER (WHERE (mp.ncm IS NULL OR trim(mp.ncm) = ''
+                                    OR mp.description IS NULL OR trim(mp.description) = '')
+                               AND mp.id NOT IN (
+                                 SELECT product_id FROM ai_enrichment_suggestions WHERE status = 'pending'
+                               ))::int AS backlog
+       FROM master_products mp
+       WHERE mp.catalog_status = 'active' AND mp.archived_at IS NULL`
+    );
+    const pending = await query<{ count: number }>(
+      `SELECT count(*)::int AS count FROM ai_enrichment_suggestions WHERE status = 'pending'`
+    );
+    const row = rows.rows[0] ?? { total: 0, missing_ncm: 0, missing_description: 0, backlog: 0 };
+    const pendingCount = pending.rows[0]?.count ?? 0;
+    // Backlog efetivo = ainda não enfileirado + já aguardando aprovação.
+    const effectiveBacklog = row.backlog + pendingCount;
+    const progressPct = row.total === 0 ? 100 : Math.round((1000 * (row.total - effectiveBacklog)) / row.total) / 10;
+    res.json({
+      totalActive: row.total,
+      missingNcm: row.missing_ncm,
+      missingDescription: row.missing_description,
+      pendingSuggestions: pendingCount,
+      backlog: effectiveBacklog,
+      progressPct,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 /** Saúde da fila de IA: contadores BullMQ + falhas agrupadas + sugestões pendentes. */
 aiEnrichmentRouter.get('/api/admin/ai/queue-health', admin, async (_req: Request, res: Response, next: NextFunction) => {
   try {

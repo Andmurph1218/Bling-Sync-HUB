@@ -106,6 +106,15 @@ interface CatalogHome {
   channels: Array<{ provider: string; expires_at: string; has_refresh: boolean }>;
 }
 
+interface AiBacklog {
+  totalActive: number;
+  missingNcm: number;
+  missingDescription: number;
+  pendingSuggestions: number;
+  backlog: number;
+  progressPct: number;
+}
+
 export default function HomePage() {
   const { hasRole } = useCurrentRole();
   const [state, setState] = useState<OperationalStatePayload | null>(null);
@@ -129,6 +138,7 @@ export default function HomePage() {
   const [syncStarting, setSyncStarting] = useState(false);
   const [enrichmentLive, setEnrichmentLive] = useState(false);
   const [duplicateCount, setDuplicateCount] = useState(0);
+  const [aiBacklog, setAiBacklog] = useState<AiBacklog | null>(null);
 
   const pullSyncStatus = async () => {
     try {
@@ -172,6 +182,11 @@ export default function HomePage() {
       } else {
         setCatalogHome(null);
         setCatalogHomeError('Não foi possível ler os cards do catálogo.');
+      }
+      try {
+        setAiBacklog(await apiFetch<AiBacklog>('/api/ai/backlog'));
+      } catch {
+        setAiBacklog(null); // viewer sem permissão não vê o card
       }
     } catch {
       setState(null);
@@ -512,6 +527,46 @@ export default function HomePage() {
               {nuvemshopHealthNote}
             </p>
           </CockpitCard>
+
+          {aiBacklog && (
+            <CockpitCard
+              label="Backlog de Enriquecimento IA"
+              icon={<Sparkles className="h-3.5 w-3.5 text-indigo-600 dark:text-[#9d8fff]" aria-hidden />}
+              aside={<span className="text-[11px] text-text-muted">zerar backlog</span>}
+            >
+              <Link href="/problemas?filtro=aprovacao-ia" className="rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-copper/60">
+                <p className="text-[32px] font-bold leading-none tracking-tight tabular-nums text-text-primary">
+                  {formatCount(aiBacklog.backlog)}
+                </p>
+                <p className="mt-2 text-xs text-text-muted">
+                  produtos por enriquecer ({aiBacklog.progressPct}% concluído)
+                </p>
+                <div
+                  className="mt-3 h-2 overflow-hidden rounded-full bg-bg-base dark:bg-white/[0.07]"
+                  role="meter"
+                  aria-valuenow={aiBacklog.progressPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="Progresso do enriquecimento por IA"
+                >
+                  <div
+                    className="ui-progress h-full w-full rounded-full bg-indigo-600 dark:bg-[#9d8fff]"
+                    style={{ transform: `scaleX(${Math.max(0, Math.min(1, aiBacklog.progressPct / 100))})` }}
+                  />
+                </div>
+              </Link>
+              <div className="mt-auto border-t border-border-color/60 pt-3 text-xs text-text-muted dark:border-white/[0.07]">
+                <p>
+                  <span className="font-semibold tabular-nums text-text-primary">{formatCount(aiBacklog.missingNcm)}</span> sem NCM
+                  {' · '}
+                  <span className="font-semibold tabular-nums text-text-primary">{formatCount(aiBacklog.missingDescription)}</span> sem descrição
+                </p>
+                <p className="mt-1">
+                  <span className="font-semibold tabular-nums text-text-primary">{formatCount(aiBacklog.pendingSuggestions)}</span> sugestões aguardando aprovação
+                </p>
+              </div>
+            </CockpitCard>
+          )}
         </div>
 
         {syncNotice && <p className="mt-3 text-xs text-text-muted" role="status">{syncNotice}</p>}

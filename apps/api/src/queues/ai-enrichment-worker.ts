@@ -202,6 +202,24 @@ export async function enqueueUsefulBatch(): Promise<{ accepted: true; queued: nu
   return { accepted: true, queued: productIds.length };
 }
 
+export const AUTO_ENRICH_SCHEDULER_ID = 'auto-enrich-daily';
+const AUTO_ENRICH_CRON = '0 3 * * *'; // 03:00 — deixa as sugestões prontas de manhã
+
+/**
+ * Agenda diária silenciosa (AUTO_ENRICH_DAILY=true): todo dia às 03:00 um job
+ * 'auto-enrich' enfileira até AI_BATCH_SIZE produtos sem NCM/descrição.
+ * Nada vai ao Bling — as sugestões esperam a aprovação do operador.
+ */
+export async function startAutoEnrichScheduler(): Promise<void> {
+  if (!env.AUTO_ENRICH_DAILY) return;
+  await getAiQueue().add(
+    'auto-enrich',
+    {},
+    { jobId: AUTO_ENRICH_SCHEDULER_ID, repeat: { pattern: AUTO_ENRICH_CRON } }
+  );
+  logger.info('Enriquecimento diário agendado', { cron: AUTO_ENRICH_CRON, batch: env.AI_BATCH_SIZE });
+}
+
 /**
  * Gera as sugestões de UM produto e grava em ai_enrichment_suggestions como 'pending'.
  * Não escreve no Bling nem no cadastro — a aprovação é decisão do operador.
@@ -266,6 +284,11 @@ export function startAiEnrichmentWorker(): Worker<AiEnrichJob> {
   worker = new Worker<AiEnrichJob>(
     AI_ENRICHMENT_QUEUE_NAME,
     async (job) => {
+      if (job.name === 'auto-enrich') {
+        const result = await enqueueAiTestBatch();
+        logger.info('ia enriquecimento diário disparado', { jobId: job.id, queued: result.queued });
+        return;
+      }
       if (job.name === 'dedup' && job.data.alertId) {
         const result = await processDedupJob(job.data.alertId);
         logger.info('ia dedup processado', { jobId: job.id, alertId: job.data.alertId, verdict: result.verdict });

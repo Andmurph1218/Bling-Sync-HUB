@@ -453,6 +453,21 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     expect(Array.isArray(res.body.deadLetters)).toBe(true);
   }, 15_000);
 
+  it('GET /api/ai/backlog resume pendências sem contar arquivados', async () => {
+    const res = await request(app).get('/api/ai/backlog').set('Cookie', cookies.get('admin')!);
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      totalActive: expect.any(Number),
+      missingNcm: expect.any(Number),
+      missingDescription: expect.any(Number),
+      pendingSuggestions: expect.any(Number),
+      backlog: expect.any(Number),
+      progressPct: expect.any(Number),
+    });
+    expect(res.body.missingNcm).toBeGreaterThan(0); // os produtos do fixture não têm NCM
+    expect(res.body.progressPct).toBeLessThanOrEqual(100);
+  });
+
   it('GET saneamento lista pares com veredito e frágeis pendentes', async () => {
     const res = await request(app).get('/api/admin/ai/saneamento').set('Cookie', cookies.get('admin')!);
     expect(res.status).toBe(200);
