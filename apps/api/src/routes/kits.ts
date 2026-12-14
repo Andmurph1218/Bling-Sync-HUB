@@ -7,8 +7,8 @@ const admin = requireRole('admin');
 
 /**
  * POST /api/admin/kits/cleanup?dry_run=true  { limit?: number }
- * Limpa produtos "kit" fora de padrão: DELETE no Bling; se bloqueado por
- * vínculos, PATCH de situação (inativa). Local só arquiva — nunca apaga.
+ * Inativa produtos com "kit" no nome cujo formato no Bling é S/V (deveria ser
+ * 'E' — Estrutura/Composição). Nunca deleta no ERP; local só arquiva.
  */
 kitsRouter.post('/api/admin/kits/cleanup', admin, async (req: Request, res: Response, next: NextFunction) => {
   try {

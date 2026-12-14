@@ -471,8 +471,17 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     expect(res.body.progressPct).toBeLessThanOrEqual(100);
   });
 
-  it('kits/cleanup dry_run lista sem chamar o ERP', async () => {
-    await insertProduct({ erpId: '7701', sku: 'KIT-1', name: '(kit promocional 3 peças)' });
+  async function insertKitFormato(erpId: string, sku: string, name: string, formato: string | null): Promise<string> {
+    const id = await insertProduct({ erpId, sku, name });
+    if (formato !== null) {
+      await query(`UPDATE master_products SET last_bling_snapshot = $1::jsonb WHERE id = $2`,
+        [JSON.stringify({ formato }), id]);
+    }
+    return id;
+  }
+
+  it('kits/cleanup dry_run lista kits com formato S/V sem chamar o ERP', async () => {
+    await insertKitFormato('7701', 'KIT-1', 'Kit 5 un. Lâmpada Infravermelha 127V', 'S');
     const before = erpCalls.length;
     const res = await request(app)
       .post('/api/admin/kits/cleanup?dry_run=true')
@@ -481,63 +490,63 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     expect(res.status).toBe(200);
     expect(res.body.dryRun).toBe(true);
     expect(res.body.total).toBeGreaterThanOrEqual(1);
-    expect(res.body.items.every((item: { outcome: string }) => item.outcome === 'pending')).toBe(true);
+    expect(res.body.items.every((item: { outcome: string; plannedAction: string }) =>
+      item.outcome === 'pending' && item.plannedAction === 'inactivate')).toBe(true);
+    expect(res.body.items.find((i: { erpId: string }) => i.erpId === '7701').formato).toBe('S');
     expect(erpCalls.length).toBe(before); // zero chamadas ao ERP
   });
 
-  it('kits/cleanup exclui quando o Bling deixa e arquiva localmente', async () => {
-    const kit = await insertProduct({ erpId: '7702', sku: 'KIT-2', name: '(kit 2 unidades)' });
-    deleteStatusForTests = 204;
+  it('kits/cleanup inativa (nunca DELETE) e arquiva localmente', async () => {
+    const kit = await insertKitFormato('7702', 'KIT-2', 'Kit 2 unidades promoção', 'V');
     const res = await request(app)
       .post('/api/admin/kits/cleanup')
       .set('Cookie', cookies.get('admin')!)
       .send({ limit: 50 });
     expect(res.status).toBe(200);
     const item = res.body.items.find((i: { erpId: string }) => i.erpId === '7702');
-    expect(item.outcome).toBe('deleted');
+    expect(item.outcome).toBe('inactivated');
+    expect(erpCalls.some((c) => c.erpId === '7702' && c.data === 'inactivate')).toBe(true);
+    expect(erpCalls.some((c) => c.data === 'delete')).toBe(false); // nenhum DELETE em hipótese alguma
     const row = await query<{ archived: boolean }>(
       `SELECT (archived_at IS NOT NULL) AS archived FROM master_products WHERE id = $1`, [kit]);
     expect(row.rows[0]?.archived).toBe(true);
   });
 
-  it('kits/cleanup inativa quando o DELETE é bloqueado por vínculos', async () => {
-    await insertProduct({ erpId: '7703', sku: 'KIT-3', name: '(kit com pedido vinculado)' });
-    deleteStatusForTests = 422;
-    try {
-      const res = await request(app)
-        .post('/api/admin/kits/cleanup')
-        .set('Cookie', cookies.get('admin')!)
-        .send({ limit: 50 });
-      expect(res.status).toBe(200);
-      const item = res.body.items.find((i: { erpId: string }) => i.erpId === '7703');
-      expect(item.outcome).toBe('inactivated');
-      expect(erpCalls.some((c) => c.erpId === '7703' && c.data === 'inactivate')).toBe(true);
-    } finally {
-      deleteStatusForTests = 204;
-    }
-  });
-
-  it('kits/cleanup nunca deleta anúncio MLB — só inativa', async () => {
-    await insertProduct({ erpId: '7705', sku: 'MLB46440000', name: 'Produto kit importado do ML' });
-    deleteStatusForTests = 204;
-    const res = await request(app)
-      .post('/api/admin/kits/cleanup')
-      .set('Cookie', cookies.get('admin')!)
-      .send({ limit: 50 });
-    expect(res.status).toBe(200);
-    const item = res.body.items.find((i: { erpId: string }) => i.erpId === '7705');
-    expect(item.plannedAction).toBe('inactivate');
-    expect(item.outcome).toBe('inactivated');
-    expect(erpCalls.some((c) => c.erpId === '7705' && c.data === 'inactivate')).toBe(true);
-    expect(erpCalls.some((c) => c.erpId === '7705' && c.data === 'delete')).toBe(false);
-  });
-
-  it('kits/cleanup não chama produtos sem "kit" no nome', async () => {
-    await insertProduct({ erpId: '7704', sku: 'NRM-1', name: 'Produto normal qualquer' });
+  it('kits/cleanup ignora kits com formato E (estrutura real)', async () => {
+    await insertKitFormato('7706', 'KIT-E', 'Kit estrutural correto', 'E');
     const res = await request(app)
       .post('/api/admin/kits/cleanup?dry_run=true')
       .set('Cookie', cookies.get('admin')!)
-      .send({});
+      .send({ limit: 200 });
+    expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7706')).toBe(false);
+  });
+
+  it('kits/cleanup ignora nome com "kit" sem snapshot de formato S/V', async () => {
+    await insertKitFormato('7707', 'KIT-NULL', 'Produto kit sem snapshot', null);
+    const res = await request(app)
+      .post('/api/admin/kits/cleanup?dry_run=true')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ limit: 200 });
+    expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7707')).toBe(false);
+  });
+
+  it('kits/cleanup ignora "kit" embutido em marca/part number (Eletrokit, Spl21kit)', async () => {
+    await insertKitFormato('7708', 'EKT-1', 'Conector Cinza Eletrokit', 'S');
+    await insertKitFormato('7709', 'SPL-1', 'Tomada Spl21kit S2116', 'S');
+    const res = await request(app)
+      .post('/api/admin/kits/cleanup?dry_run=true')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ limit: 200 });
+    expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7708')).toBe(false);
+    expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7709')).toBe(false);
+  });
+
+  it('kits/cleanup não chama produtos sem "kit" no nome', async () => {
+    await insertKitFormato('7704', 'NRM-1', 'Produto normal qualquer', 'S');
+    const res = await request(app)
+      .post('/api/admin/kits/cleanup?dry_run=true')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ limit: 200 });
     expect(res.body.items.some((i: { erpId: string }) => i.erpId === '7704')).toBe(false);
   });
 
