@@ -8,6 +8,7 @@ import { DataType, newDb } from 'pg-mem';
 import { createApp } from '../app.js';
 import { createUser } from '../auth/service.js';
 import { loadConnectors } from '../connectors/load.js';
+import { OAuthTokenManager } from '../connectors/oauth-token-manager.js';
 import { DbPoolLike, query, setPool } from '../db/pool.js';
 import { runAllMigrationsUp } from '../db/migrator.js';
 import { setRedis } from '../lib/redis.js';
@@ -56,6 +57,16 @@ async function insertReadyProduct(erpId: string, sku: string, score: number): Pr
     [productId, sku]
   );
   await query(
+    `INSERT INTO stock_warehouses (bling_warehouse_id, name, role, include_in_push)
+     VALUES ('DEP-PILOT', 'Depósito Piloto', 'seller', true)
+     ON CONFLICT (bling_warehouse_id) DO NOTHING`
+  );
+  await query(
+    `INSERT INTO variant_stock_balances (variant_id, bling_warehouse_id, saldo_fisico, saldo_virtual)
+     VALUES ($1, 'DEP-PILOT', 5, 5)`,
+    [v.rows[0].id]
+  );
+  await query(
     `INSERT INTO channel_readiness_scores (master_product_id, variant_id, score_ml, score_ns) VALUES ($1,$2,$3,$3)`,
     [productId, v.rows[0].id, score]
   );
@@ -68,6 +79,7 @@ describe('piloto de 48h — status de go-live e allowlist', () => {
   const envFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-env-')), '.env');
   const previousFlag = process.env.ENABLE_LIVE_PUBLISHING;
   const previousAllowlist = process.env.LIVE_PUBLISH_ALLOWLIST;
+  const previousStoreId = process.env.NUVEMSHOP_STORE_ID;
 
   beforeAll(async () => {
     const mem = newDb();
@@ -82,6 +94,13 @@ describe('piloto de 48h — status de go-live e allowlist', () => {
     await loadConnectors();
     fs.writeFileSync(envFile, 'ENABLE_LIVE_PUBLISHING=false\n');
     setPilotEnvFileForTests(envFile);
+    process.env.NUVEMSHOP_STORE_ID = '6667412';
+    await new OAuthTokenManager().upsertToken({
+      provider: 'nuvemshop',
+      accessToken: 'pilot-test-token',
+      refreshToken: null,
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
     for (const role of ['admin', 'operator'] as const) {
       const email = `pilot-${role}@test.local`;
       await createUser({ email, name: role, password: 'Test-pil!2026', roles: [role], mustChangePassword: false });
@@ -97,6 +116,8 @@ describe('piloto de 48h — status de go-live e allowlist', () => {
     else process.env.ENABLE_LIVE_PUBLISHING = previousFlag;
     if (previousAllowlist === undefined) delete process.env.LIVE_PUBLISH_ALLOWLIST;
     else process.env.LIVE_PUBLISH_ALLOWLIST = previousAllowlist;
+    if (previousStoreId === undefined) delete process.env.NUVEMSHOP_STORE_ID;
+    else process.env.NUVEMSHOP_STORE_ID = previousStoreId;
     if (pool) await pool.end();
     setPool(null);
   });
@@ -133,6 +154,14 @@ describe('piloto de 48h — status de go-live e allowlist', () => {
     expect(process.env.LIVE_PUBLISH_ALLOWLIST).toContain('PILOT-1');
     expect(fs.readFileSync(envFile, 'utf8')).toContain('ENABLE_LIVE_PUBLISHING=true');
     expect(fs.readFileSync(envFile, 'utf8')).toContain('LIVE_PUBLISH_ALLOWLIST=PILOT-1');
+    // VITEST: createPublishJobs processa o item na hora — o POST real à Nuvemshop falha
+    // (sem mock de rede) e vira 'failed'. O que importa aqui: o start enfileirou o SKU.
+    const job = await query<{ status: string }>(
+      `SELECT status FROM publish_queue pq
+       JOIN master_products mp ON mp.id = pq.product_id
+       WHERE mp.erp_sku = 'PILOT-1' AND pq.channel = 'nuvemshop'`
+    );
+    expect(job.rows).toHaveLength(1);
     const run = await query<{ skus: unknown }>(`SELECT skus FROM pilot_runs WHERE status='active'`);
     const skus = typeof run.rows[0].skus === 'string' ? JSON.parse(run.rows[0].skus) : run.rows[0].skus;
     expect(skus).toContain('PILOT-1');
@@ -205,6 +234,12 @@ describe('piloto de 48h — status de go-live e allowlist', () => {
     expect(res.body.skus).toContain('PILOT-2');
     expect(process.env.LIVE_PUBLISH_ALLOWLIST).toContain('PILOT-2');
     expect(fs.readFileSync(envFile, 'utf8')).toContain('PILOT-2');
+    const queuedJob = await query<{ status: string }>(
+      `SELECT status FROM publish_queue pq
+       JOIN master_products mp ON mp.id = pq.product_id
+       WHERE mp.erp_sku = 'PILOT-2' AND pq.channel = 'nuvemshop'`
+    );
+    expect(queuedJob.rows).toHaveLength(1);
     const run = await query<{ skus: unknown }>(`SELECT skus FROM pilot_runs WHERE status='active'`);
     expect(run.rows[0].skus).toContain('PILOT-2');
   });

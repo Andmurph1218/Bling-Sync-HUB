@@ -4,6 +4,7 @@ import { completenessOkSql } from '../catalog/list.js';
 import { ACTIVE_CATALOG_CHANNELS } from '../config/channels.js';
 import { query } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
+import { enqueueReadyProducts } from '../queues/publish-queue.js';
 
 /**
  * CTE mínima de `catalog_display` (variante de exibição por produto) — o
@@ -153,6 +154,7 @@ export async function getGoLiveStatus(): Promise<GoLiveStatus> {
 }
 
 export interface PilotSku {
+  id: string;
   erp_sku: string;
   name: string | null;
   cre: number;
@@ -160,9 +162,9 @@ export interface PilotSku {
 
 /** Top SKUs para o piloto: checklist HUB 100% e melhor CRE de canal > 70. */
 export async function selectPilotSkus(limit = 10): Promise<PilotSku[]> {
-  const rows = await query<{ erp_sku: string; name: string | null; cre: number }>(
+  const rows = await query<{ id: string; erp_sku: string; name: string | null; cre: number }>(
     `${DISPLAY_VARIANT_CTE}
-     SELECT mp.erp_sku, mp.name, sc.cre::int AS cre
+     SELECT mp.id::text AS id, mp.erp_sku, mp.name, sc.cre::int AS cre
      FROM master_products mp
      JOIN dv ON dv.master_product_id = mp.id
      JOIN (
@@ -199,10 +201,15 @@ export interface StartPilotOptions {
   force?: boolean;
 }
 
+export interface PilotEnqueueResult {
+  queued: number;
+  skipped: Array<{ id: string; sku: string; reason: string }>;
+}
+
 export async function startPilot(
   startedBy: string | null,
   options: StartPilotOptions = {}
-): Promise<{ skus: string[]; startedAt: string }> {
+): Promise<{ skus: string[]; startedAt: string; publish: PilotEnqueueResult }> {
   const limit = Math.max(1, Math.min(10, Math.floor(options.limit ?? 10)));
   const status = await getGoLiveStatus();
   if (status.pilot.active) {
@@ -220,7 +227,8 @@ export async function startPilot(
     logger.warn('Piloto iniciado com force: gates ignorados', { blockers, startedBy });
   }
 
-  const skus = (await selectPilotSkus(limit)).map((row) => row.erp_sku);
+  const selected = await selectPilotSkus(limit);
+  const skus = selected.map((row) => row.erp_sku);
   if (skus.length === 0) {
     throw new PilotError('Nenhum SKU com checklist 100% e CRE > 70 encontrado para o piloto.', 'no_skus');
   }
@@ -232,8 +240,27 @@ export async function startPilot(
     `INSERT INTO pilot_runs (skus, started_by) VALUES ($1::jsonb, $2) RETURNING started_at`,
     [JSON.stringify(skus), startedBy]
   );
-  logger.info('Piloto de 48h iniciado', { skus, startedBy });
-  return { skus, startedAt: new Date(run.rows[0].started_at).toISOString() };
+
+  // Piloto auto-contido: iniciar = enfileirar na publish_queue (dedup por produto+canal aberto).
+  // Falha de configuração do canal não derruba o piloto já registrado — vira skipped reportado.
+  const publish = await enqueuePilotSkus(selected.map((row) => ({ id: row.id, sku: row.erp_sku })));
+  logger.info('Piloto de 48h iniciado', { skus, startedBy, queued: publish.queued, skipped: publish.skipped.length });
+  return {
+    skus,
+    startedAt: new Date(run.rows[0].started_at).toISOString(),
+    publish,
+  };
+}
+
+async function enqueuePilotSkus(items: Array<{ id: string; sku: string }>): Promise<PilotEnqueueResult> {
+  try {
+    const result = await enqueueReadyProducts(items.map((item) => item.id), 'nuvemshop');
+    return { queued: result.queued.length, skipped: result.skipped };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger.warn('Enfileiramento dos SKUs do piloto falhou', { error: message, stack: error instanceof Error ? error.stack : undefined });
+    return { queued: 0, skipped: items.map((item) => ({ ...item, reason: message })) };
+  }
 }
 
 /**
@@ -242,22 +269,29 @@ export async function startPilot(
  */
 export async function expandPilot(
   limit = 10
-): Promise<{ skus: string[]; added: string[] }> {
+): Promise<{ skus: string[]; added: string[]; publish: PilotEnqueueResult }> {
   const status = await getGoLiveStatus();
   if (!status.pilot.active) {
     throw new PilotError('Nenhum piloto em andamento para expandir.', 'not_running');
   }
   const current = new Set(status.pilot.skus);
-  const candidates = (await selectPilotSkus(Math.max(1, Math.min(50, Math.floor(limit))))).map((row) => row.erp_sku);
-  const added = candidates.filter((sku) => !current.has(sku));
+  const candidates = await selectPilotSkus(Math.max(1, Math.min(50, Math.floor(limit))));
+  const added = candidates.filter((row) => !current.has(row.erp_sku));
   if (added.length === 0) {
     throw new PilotError('Nenhum SKU novo elegível (checklist 100% + CRE > 70) para expandir.', 'no_skus');
   }
-  const merged = [...current, ...added];
+  const merged = [...current, ...added.map((row) => row.erp_sku)];
   persistEnvVar('LIVE_PUBLISH_ALLOWLIST', merged.join(','));
   await query(`UPDATE pilot_runs SET skus = $1::jsonb WHERE status = 'active'`, [JSON.stringify(merged)]);
-  logger.info('Piloto expandido', { added, total: merged.length });
-  return { skus: merged, added };
+
+  // Expandir também enfileira os novos SKUs (dedup protege contra reenvio).
+  const publish = await enqueuePilotSkus(added.map((row) => ({ id: row.id, sku: row.erp_sku })));
+  logger.info('Piloto expandido', { added: added.map((row) => row.erp_sku), total: merged.length, queued: publish.queued });
+  return {
+    skus: merged,
+    added: added.map((row) => row.erp_sku),
+    publish,
+  };
 }
 
 export async function stopPilot(): Promise<{ stopped: boolean }> {
