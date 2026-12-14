@@ -73,8 +73,9 @@ export function SaneamentoPanel({
   const [bulkBusy, setBulkBusy] = useState<'dismiss' | 'merge' | 'different' | 'disposable' | 'useful' | 'catalog' | null>(null);
   const [kitBusy, setKitBusy] = useState<'dry' | 'run' | null>(null);
   const [kitReport, setKitReport] = useState<{
-    dryRun: boolean; total: number; deleted: number; inactivated: number; errors: number;
-    items: Array<{ erpId: string; name: string | null; outcome: string; detail?: string }>;
+    dryRun: boolean; total: number; plannedDelete: number; plannedInactivate: number;
+    deleted: number; inactivated: number; errors: number;
+    items: Array<{ erpId: string; erpSku: string | null; name: string | null; plannedAction: 'delete' | 'inactivate'; outcome: string; detail?: string }>;
   } | null>(null);
 
   const load = useCallback(async () => {
@@ -334,10 +335,12 @@ export function SaneamentoPanel({
       );
       setKitReport(report);
       if (dryRun) {
-        onNotice(`${report.total.toLocaleString('pt-BR')} produto(s) "kit" serão processados.`);
+        onNotice(
+          `${report.total.toLocaleString('pt-BR')} kit(s) encontrados: ${report.plannedInactivate} a inativar, ${report.plannedDelete} a excluir. Revise antes de executar.`
+        );
       } else {
         onNotice(
-          `Limpeza concluída: ${report.deleted} excluído(s), ${report.inactivated} inativado(s), ${report.errors} erro(s).`
+          `Limpeza concluída: ${report.inactivated} inativado(s) no Bling, ${report.deleted} excluído(s), ${report.errors} erro(s).`
         );
         await load();
       }
@@ -346,6 +349,25 @@ export function SaneamentoPanel({
     } finally {
       setKitBusy(null);
     }
+  };
+
+  /** Exporta a lista do dry-run para revisão no Excel. */
+  const exportKitCsv = () => {
+    if (!kitReport) return;
+    const escape = (value: string | null) => `"${(value ?? '').replace(/"/g, '""')}"`;
+    const rows = [
+      'erp_id;sku;nome;acao_prevista',
+      ...kitReport.items.map((item) =>
+        [item.erpId, escape(item.erpSku), escape(item.name), item.plannedAction === 'inactivate' ? 'INATIVAR' : 'EXCLUIR'].join(';')
+      ),
+    ];
+    const blob = new Blob([`﻿${rows.join('\n')}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `limpeza-kits-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   if (loading) {
@@ -675,10 +697,19 @@ export function SaneamentoPanel({
                 {kitBusy === 'dry' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ScanSearch className="h-3.5 w-3.5" />}
                 Analisar Kits (Dry-run)
               </button>
+              {kitReport?.dryRun && kitReport.total > 0 && (
+                <button
+                  type="button"
+                  onClick={exportKitCsv}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-color px-3 py-1.5 text-xs font-semibold text-text-primary"
+                >
+                  Exportar Lista (CSV)
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
-                  if (window.confirm(`Executar a limpeza em ${kitReport?.total ?? 'até 50'} kit(s)? Tenta excluir no Bling e inativa o que tiver vínculo.`)) {
+                  if (window.confirm(`Executar a limpeza em ${kitReport?.total ?? 'até 50'} kit(s)? Anúncios MLB só são inativados; kits "(kit…)" tentam exclusão com inativação se bloquear.`)) {
                     void runKitCleanup(false);
                   }
                 }}
@@ -694,20 +725,27 @@ export function SaneamentoPanel({
             <div className="mt-4 space-y-1.5" role="status">
               <p className="text-xs font-semibold text-text-primary">
                 {kitReport.dryRun
-                  ? `${kitReport.total.toLocaleString('pt-BR')} produto(s) "kit" encontrados — nenhuma chamada ao Bling foi feita.`
-                  : `${kitReport.deleted} excluído(s) · ${kitReport.inactivated} inativado(s) · ${kitReport.errors} erro(s)`}
+                  ? `${kitReport.total.toLocaleString('pt-BR')} kit(s) encontrados — ${kitReport.plannedInactivate} a inativar, ${kitReport.plannedDelete} a excluir. Nenhuma chamada ao Bling foi feita; revise a lista (CSV disponível) antes de executar.`
+                  : `${kitReport.inactivated} inativado(s) no Bling · ${kitReport.deleted} excluído(s) · ${kitReport.errors} erro(s)`}
               </p>
               <ul className="max-h-48 space-y-1 overflow-y-auto text-xs text-text-muted" tabIndex={0} role="region" aria-label="Relatório da limpeza de kits">
                 {kitReport.items.slice(0, 50).map((item) => (
                   <li key={item.erpId} className="flex items-center justify-between gap-3 rounded-lg border border-border-color/60 bg-bg-base/50 px-3 py-1.5 dark:border-white/[0.07]">
-                    <span className="truncate">{item.name ?? item.erpId}</span>
+                    <span className="min-w-0 truncate">
+                      <span className="mr-2 font-mono text-[11px] text-text-muted">{item.erpSku ?? item.erpId}</span>
+                      {item.name ?? '—'}
+                    </span>
                     <span className={`shrink-0 font-semibold ${
-                      item.outcome === 'deleted' ? 'text-emerald-700 dark:text-[#52dc86]'
-                      : item.outcome === 'inactivated' ? 'text-amber-700 dark:text-amber-300'
-                      : item.outcome === 'error' ? 'text-red-700 dark:text-red-300'
-                      : 'text-text-muted'
+                      kitReport.dryRun
+                        ? (item.plannedAction === 'inactivate' ? 'text-amber-700 dark:text-amber-300' : 'text-red-700 dark:text-red-300')
+                        : item.outcome === 'deleted' ? 'text-emerald-700 dark:text-[#52dc86]'
+                        : item.outcome === 'inactivated' ? 'text-amber-700 dark:text-amber-300'
+                        : item.outcome === 'error' ? 'text-red-700 dark:text-red-300'
+                        : 'text-text-muted'
                     }`}>
-                      {item.outcome === 'deleted' ? 'Excluído'
+                      {kitReport.dryRun
+                        ? (item.plannedAction === 'inactivate' ? 'INATIVAR' : 'EXCLUIR')
+                        : item.outcome === 'deleted' ? 'Excluído'
                         : item.outcome === 'inactivated' ? 'Inativado'
                         : item.outcome === 'error' ? `Erro${item.detail ? `: ${item.detail}` : ''}`
                         : 'Pendente'}

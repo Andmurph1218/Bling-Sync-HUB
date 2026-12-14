@@ -472,7 +472,7 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
   });
 
   it('kits/cleanup dry_run lista sem chamar o ERP', async () => {
-    await insertProduct({ erpId: '7701', sku: 'KIT-1', name: 'Kit promocional 3 peças' });
+    await insertProduct({ erpId: '7701', sku: 'KIT-1', name: '(kit promocional 3 peças)' });
     const before = erpCalls.length;
     const res = await request(app)
       .post('/api/admin/kits/cleanup?dry_run=true')
@@ -486,7 +486,7 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
   });
 
   it('kits/cleanup exclui quando o Bling deixa e arquiva localmente', async () => {
-    const kit = await insertProduct({ erpId: '7702', sku: 'KIT-2', name: 'kit 2 unidades' });
+    const kit = await insertProduct({ erpId: '7702', sku: 'KIT-2', name: '(kit 2 unidades)' });
     deleteStatusForTests = 204;
     const res = await request(app)
       .post('/api/admin/kits/cleanup')
@@ -501,7 +501,7 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
   });
 
   it('kits/cleanup inativa quando o DELETE é bloqueado por vínculos', async () => {
-    await insertProduct({ erpId: '7703', sku: 'KIT-3', name: 'KIT com pedido vinculado' });
+    await insertProduct({ erpId: '7703', sku: 'KIT-3', name: '(kit com pedido vinculado)' });
     deleteStatusForTests = 422;
     try {
       const res = await request(app)
@@ -515,6 +515,21 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     } finally {
       deleteStatusForTests = 204;
     }
+  });
+
+  it('kits/cleanup nunca deleta anúncio MLB — só inativa', async () => {
+    await insertProduct({ erpId: '7705', sku: 'MLB46440000', name: 'Produto kit importado do ML' });
+    deleteStatusForTests = 204;
+    const res = await request(app)
+      .post('/api/admin/kits/cleanup')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ limit: 50 });
+    expect(res.status).toBe(200);
+    const item = res.body.items.find((i: { erpId: string }) => i.erpId === '7705');
+    expect(item.plannedAction).toBe('inactivate');
+    expect(item.outcome).toBe('inactivated');
+    expect(erpCalls.some((c) => c.erpId === '7705' && c.data === 'inactivate')).toBe(true);
+    expect(erpCalls.some((c) => c.erpId === '7705' && c.data === 'delete')).toBe(false);
   });
 
   it('kits/cleanup não chama produtos sem "kit" no nome', async () => {
