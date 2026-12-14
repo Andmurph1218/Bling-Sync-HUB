@@ -295,6 +295,9 @@ catalogRouter.get('/api/catalog/home', requireAuth, async (_req: Request, res: R
             ? 'Conectado'
             : mlStatus.label,
         linkedCount: linkedMercadoLivreCount,
+        pausedReason: MERCADO_LIVRE_ACTIVE
+          ? null
+          : 'Canal desligado no HUB até nova autorização da operação. Nada é publicado nem sincronizado; os vínculos existentes são preservados.',
       },
     ];
     res.status(200).json({

@@ -4,7 +4,6 @@ import React from 'react';
 import Link from 'next/link';
 import {
   AlertTriangle,
-  ArrowUpRight,
   BadgeDollarSign,
   CheckCircle2,
   CircleSlash,
@@ -19,8 +18,8 @@ import {
 } from 'lucide-react';
 
 /**
- * Peças do cockpit da Visão Geral. O foco da tela é "onde o catálogo vaza":
- * cada número leva à lista já filtrada, e o funil marca o maior gargalo.
+ * Peças da Visão Geral. Hierarquia: 1 KPI principal (saúde), 3 secundários,
+ * faixa de Go-Live, diagnóstico (funil) + ações. Cada dado aparece uma vez só.
  */
 
 export function formatCount(value: number): string {
@@ -47,77 +46,81 @@ export const TONE_TEXT: Record<HealthTone, string> = {
   bad: 'text-rose-700 dark:text-rose-300',
 };
 
-/** Cartão-base do topo: mesmo raio, padding e título em caixa alta para os 4. */
-export function CockpitCard({
-  label,
+/**
+ * Cartão-base da Home: raio 16px, padding 20px, título como heading de 14px.
+ * `h-full` + flex-col: vizinhos na mesma linha do grid ficam com a mesma altura
+ * e o `footer` gruda no fundo.
+ */
+export function DashCard({
+  title,
   icon,
-  aside,
+  action,
+  footer,
+  className = '',
   children,
 }: {
-  label: string;
-  icon: React.ReactNode;
-  aside?: React.ReactNode;
+  title: string;
+  icon?: LucideIcon;
+  action?: React.ReactNode;
+  footer?: React.ReactNode;
+  className?: string;
   children: React.ReactNode;
 }) {
+  const Icon = icon;
   return (
-    <article className="ui-card flex flex-col">
-      <header className="flex items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-          {icon}
-          {label}
-        </span>
-        {aside}
+    <section className={`ui-card flex h-full flex-col ${className}`} aria-label={title}>
+      <header className="flex items-center justify-between gap-3">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-text-primary">
+          {Icon && <Icon className="h-4 w-4 shrink-0 text-text-muted" aria-hidden />}
+          {title}
+        </h2>
+        {action}
       </header>
       <div className="mt-4 flex flex-1 flex-col">{children}</div>
-    </article>
+      {footer && (
+        <div className="mt-4 border-t border-border-color/50 pt-3 text-xs text-text-muted dark:border-white/[0.07]">
+          {footer}
+        </div>
+      )}
+    </section>
   );
 }
 
-export interface ActionTopic {
-  key: string;
+/** Barra de progresso fina, animada por scaleX (sem layout por quadro). */
+export function ProgressBar({
+  value,
+  label,
+  tone,
+  size = 'sm',
+  marker,
+}: {
+  value: number;
   label: string;
-  count: number;
-  href: string;
-  severity: 'block' | 'warn';
-}
-
-/** Cada pendência é uma linha clicável que leva à lista filtrada. */
-export function ActionTopicList({ topics }: { topics: ActionTopic[] }) {
-  const visible = topics.filter((topic) => topic.count > 0);
-  if (visible.length === 0) {
-    return (
-      <p className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-[#52dc86]">
-        <CheckCircle2 className="h-4 w-4" aria-hidden />
-        Nenhuma ação pendente no catálogo.
-      </p>
-    );
-  }
+  tone: HealthTone | 'neutral';
+  size?: 'sm' | 'lg';
+  /** Marca de meta em % (ex.: 80). */
+  marker?: number;
+}) {
+  const ratio = Math.max(0, Math.min(1, value / 100));
+  const fill = tone === 'neutral' ? 'bg-text-primary/45 dark:bg-[#f5dbb6]/70' : TONE_BAR[tone];
   return (
-    <ul className="-mx-2 space-y-0.5">
-      {visible.map((topic) => (
-        <li key={topic.key}>
-          <Link
-            href={topic.href}
-            className="group flex items-center justify-between gap-3 rounded-lg px-2 py-1.5 transition-colors hover:bg-bg-base focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-copper/60 dark:hover:bg-white/[0.05]"
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              <span
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${topic.severity === 'block' ? 'bg-rose-500' : 'bg-amber-500'}`}
-                aria-hidden
-              />
-              <span className="truncate text-xs text-text-primary">{topic.label}</span>
-            </span>
-            <span className="flex items-center gap-1">
-              <span className="text-sm font-bold tabular-nums text-text-primary">{formatCount(topic.count)}</span>
-              <ArrowUpRight
-                className="h-3.5 w-3.5 text-text-muted opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
-                aria-hidden
-              />
-            </span>
-          </Link>
-        </li>
-      ))}
-    </ul>
+    <div
+      className={`relative overflow-hidden rounded-full bg-bg-base dark:bg-white/[0.07] ${size === 'lg' ? 'h-2.5' : 'h-1.5'}`}
+      role="meter"
+      aria-valuenow={Math.round(value)}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-label={label}
+    >
+      <div className={`ui-progress h-full w-full rounded-full ${fill}`} style={{ transform: `scaleX(${ratio})` }} />
+      {marker !== undefined && (
+        <span
+          aria-hidden
+          className="absolute inset-y-0 w-0.5 bg-text-primary/60"
+          style={{ left: `${marker}%` }}
+        />
+      )}
+    </div>
   );
 }
 
@@ -127,120 +130,65 @@ export interface FunnelStage {
   value: number;
   href: string;
   /** Rótulo do que falta nesta etapa (ex.: "sem capa"). */
-  missingLabel?: string;
+  missingLabel: string;
   description?: string;
-  final?: boolean;
 }
 
 /**
- * Funil horizontal. Cada barra mede contra o total do catálogo; o rodapé de cada
- * etapa mostra quantos produtos ficam de fora, e a etapa que mais perde ganha a
- * marca "Maior gargalo".
+ * Funil de cobertura. Cada barra mede contra o catálogo ativo e usa cor
+ * semântica pelo percentual (verde ≥80, âmbar ≥50, vermelho abaixo). O maior
+ * vazamento vira uma linha discreta no rodapé, sem badge competindo com o dado.
  */
 export function CoverageFunnel({ total, stages }: { total: number; stages: FunnelStage[] }) {
   const safeTotal = Math.max(total, 1);
-  const leaks = stages
-    .filter((stage) => !stage.final && stage.missingLabel)
-    .map((stage) => ({ key: stage.key, missing: Math.max(0, total - stage.value) }));
-  const worst = leaks.reduce<{ key: string; missing: number } | null>(
-    (best, leak) => (leak.missing > (best?.missing ?? 0) ? leak : best),
-    null
-  );
+  const worst = stages.reduce<{ stage: FunnelStage; missing: number } | null>((best, stage) => {
+    const missing = Math.max(0, total - stage.value);
+    return missing > (best?.missing ?? 0) ? { stage, missing } : best;
+  }, null);
 
   return (
-    <ol className="space-y-3.5">
-      <li>
-        <FunnelRow label="Total no catálogo" value={total} percent={100} href="/catalogo" tone="base" />
-      </li>
-      {stages.map((stage) => {
-        const percent = Math.round((stage.value / safeTotal) * 100);
-        const missing = Math.max(0, total - stage.value);
-        const isWorst = worst !== null && worst.key === stage.key && worst.missing > 0;
-        return (
-          <li key={stage.key}>
-            <FunnelRow
-              label={stage.label}
-              value={stage.value}
-              percent={percent}
-              href={stage.href}
-              tone={stage.final ? 'final' : isWorst ? 'worst' : 'stage'}
-              leak={
-                !stage.final && stage.missingLabel && missing > 0
-                  ? `${formatCount(missing)} ${stage.missingLabel}`
-                  : undefined
-              }
-              badge={isWorst ? 'Maior gargalo' : undefined}
-            />
-            {stage.description && (
-              <p className="mt-1 text-xs leading-relaxed text-text-muted">{stage.description}</p>
-            )}
-          </li>
-        );
-      })}
-    </ol>
-  );
-}
-
-function FunnelRow({
-  label,
-  value,
-  percent,
-  href,
-  tone,
-  leak,
-  badge,
-}: {
-  label: string;
-  value: number;
-  percent: number;
-  href: string;
-  tone: 'base' | 'stage' | 'worst' | 'final';
-  leak?: string;
-  badge?: string;
-}) {
-  const bar =
-    tone === 'final'
-      ? 'bg-emerald-600 dark:bg-[#3ecf74]'
-      : tone === 'worst'
-        ? 'bg-rose-500/80 dark:bg-rose-500/80'
-        : tone === 'base'
-          ? 'bg-text-primary/20 dark:bg-[#f5dbb6]/35'
-          : 'bg-text-primary/35 dark:bg-[#f5dbb6]/70';
-  return (
-    <Link
-      href={href}
-      className="group block rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-copper/60"
-    >
-      <div className="flex items-baseline justify-between gap-3">
-        <span className="flex items-center gap-2">
-          <span
-            className={`text-xs font-semibold ${tone === 'final' ? 'text-emerald-700 dark:text-[#52dc86]' : 'text-text-primary'}`}
-          >
-            {label}
+    <div className="flex flex-1 flex-col">
+      <ol className="space-y-4">
+        {stages.map((stage) => {
+          const percent = Math.round((stage.value / safeTotal) * 100);
+          const missing = Math.max(0, total - stage.value);
+          return (
+            <li key={stage.key}>
+              <Link href={stage.href} className="group block rounded-lg">
+                <div className="flex items-baseline justify-between gap-3">
+                  <span className="text-sm text-text-primary group-hover:underline">{stage.label}</span>
+                  <span className="flex items-baseline gap-2 tabular-nums">
+                    <span className="text-sm font-semibold text-text-primary">{formatCount(stage.value)}</span>
+                    <span className="w-10 text-right text-xs text-text-muted">{percent}%</span>
+                  </span>
+                </div>
+                <div className="mt-2">
+                  <ProgressBar value={percent} label={`${stage.label}: ${percent}%`} tone={healthToneOf(percent)} />
+                </div>
+                {missing > 0 && (
+                  <p className="mt-1 text-xs text-text-muted">
+                    {formatCount(missing)} {stage.missingLabel}
+                  </p>
+                )}
+              </Link>
+              {stage.description && <p className="mt-1 text-xs text-text-muted">{stage.description}</p>}
+            </li>
+          );
+        })}
+      </ol>
+      {worst && worst.missing > 0 && (
+        <p className="mt-auto pt-4 text-xs text-text-muted">
+          Maior perda:{' '}
+          <span className="font-semibold tabular-nums text-text-primary">
+            {formatCount(worst.missing)} {worst.stage.missingLabel}
           </span>
-          {badge && (
-            <span className="rounded-full border border-rose-500/40 bg-rose-500/10 px-2 py-px text-[10px] font-semibold uppercase tracking-wider text-rose-700 dark:text-rose-300">
-              {badge}
-            </span>
-          )}
-        </span>
-        <span className="flex items-baseline gap-2 tabular-nums">
-          <span
-            className={`text-sm font-bold ${tone === 'final' ? 'text-emerald-700 dark:text-[#52dc86]' : 'text-text-primary'}`}
-          >
-            {formatCount(value)}
-          </span>
-          <span className="w-9 text-right text-[11px] text-text-muted">{percent}%</span>
-        </span>
-      </div>
-      <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-bg-base dark:bg-white/[0.06]">
-        <div
-          className={`ui-progress h-full w-full rounded-full ${bar}`}
-          style={{ transform: `scaleX(${Math.max(value > 0 ? 0.015 : 0, Math.min(1, percent / 100))})` }}
-        />
-      </div>
-      {leak && <p className="mt-1 text-[11px] text-text-muted">−{leak}</p>}
-    </Link>
+          .{' '}
+          <Link href={worst.stage.href} className="font-semibold text-text-primary underline underline-offset-2">
+            Ver lista
+          </Link>
+        </p>
+      )}
+    </div>
   );
 }
 

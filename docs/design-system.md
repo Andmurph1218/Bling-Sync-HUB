@@ -44,6 +44,34 @@ Fonte da verdade: `apps/web/src/app/globals.css`.
 - Inputs mantêm semântica nativa; foco tem outline de 2px e halo de 3px. No móvel, texto de formulário em 16px evita zoom involuntário.
 - Status não depende exclusivamente de cor: manter rótulo e ícone. Vermelho é bloqueio/falha, âmbar é atenção, verde é sucesso/prontidão.
 
+## Visão Geral (Home) — hierarquia
+
+A Home acumulou cards e perdeu hierarquia. Auditoria contra os tokens acima, antes do redesign:
+
+| Desvio | Onde | Regra |
+| --- | --- | --- |
+| 4–6 KPIs com o mesmo peso; saúde (o número crítico) no 3º card | Topo | Um KPI principal; o resto é secundário |
+| Cards da mesma linha com alturas diferentes (Backlog IA × Go-Live) | Grid de 4 colunas com 6 cards | Vizinhos de linha têm a mesma altura (`DashCard` com `h-full`, rodapé `mt-auto`) |
+| O mesmo dado em vários cards: backlog de IA (card + Go-Live), sem NCM (backlog + funil + "Ações necessárias"), prontos (saúde + funil), total (card + funil), Shadow (badge + subtítulo) | Topo, Go-Live, funil | Cada dado aparece uma vez |
+| Texto 10–11px em blocos densos ("10.511 sem NCM · 22.496 sem descrição · …") | Backlog, Go-Live, funil | Microcopy mínimo de 12px; uma informação por linha |
+| Rótulos de card em caixa alta com tracking (eyebrow) | Todos os cards | Título é heading de 14px/600 em caixa normal |
+| Badges competindo: "MAIOR GARGALO", "PUBLICANDO", "Saudável", "Shadow Ativo" | Funil, Go-Live, Nuvemshop, header | Cor de status só onde indica ação; nada de badge decorativo |
+| Ícones 14px com uma cor por card (cobre, azul, índigo, verde) | Cabeçalhos | Ícones lucide 16px (20px em ações), cor `text-muted` |
+| Motivo de bloqueio em parágrafo ("Habilite os itens acima … 10 SKUs com checklist 100% e CRE > 70") | Go-Live | Motivo curto e acionável: "Faltam 9 SKUs com CRE > 70" |
+| Banner "Sem SKU" ocupando o topo com dado secundário | Abaixo do header | O dado vive no funil |
+| "Mercado Livre · Pausado" sem explicação | Canais | Motivo vem da API (`pausedReason`) em tooltip acessível por teclado |
+| Paddings 14/18/24px e raios 12/16/24px misturados | Cards e linhas internas | Card 20px/16px de raio; controles 8px |
+
+Hierarquia adotada (de cima para baixo):
+
+1. **Saúde do catálogo** — único KPI principal: 48px/700, barra larga (10px) com marca da meta de 80% e a frase "N produtos prontos para vender · meta 80%". O número fica neutro; a cor semântica vai só na barra.
+2. **Três secundários de mesma altura** — Catálogo ativo (produtos + variações), Backlog de IA (backlog, barra fina, "N sugestões aguardando aprovação → revisar") e Canais (vinculados na Nuvemshop + saúde do envio; canais pausados com motivo). KPI 32px/700. Em 640–1023px: 2 + 1 com Canais na linha inteira; abaixo de 640px, empilhados.
+3. **Go-Live** — faixa larga: checklist de 5 itens (ícone + rótulo 14px + detalhe 12px) e **um** CTA primário à direita. Regra do CTA: Expandir/Iniciar quando liberado; se bloqueado e houver sugestões de IA pendentes, o CTA vira "Aprovar sugestões (N)" e o bloqueio vira o motivo curto abaixo. "Encerrar piloto" é ghost.
+4. **Cobertura do catálogo + Ações recomendadas** — funil sem total nem "prontos" (já estão acima), barras com cor por percentual (verde ≥80, âmbar ≥50, vermelho abaixo) e "Maior perda: …" numa linha discreta no rodapé. Ações: Enriquecer com IA (modal de confirmação com custo e tempo), Revisar aprovação IA, Sincronizar vínculos — linhas de 56px, mesmo peso. "Copiar imagens e NCM do ERP" fica como link discreto.
+5. **Atividade recente** — 5 eventos e "Ver auditoria".
+
+Escala da Home: H1 28px · KPI principal 48px · KPI secundário 32px · título de card 14px/600 · corpo 14px · microcopy 12px. Números sempre `toLocaleString('pt-BR')` e `tabular-nums`. Gutter entre cards 16px; entre linhas 24px.
+
 ## Movimento
 
 | Token | Valor | Uso |
@@ -69,7 +97,7 @@ Fonte da verdade: `apps/web/src/app/globals.css`.
 - Regras globais de superfície, tipografia, foco, controles, tabelas e movimento reduzido afetam todas as rotas.
 - Overlays encontrados na varredura foram migrados em Catálogo, Matching, Problemas, Fiscal NCM, Atributos, Canais, Vínculos, Importações, Auditoria, Integrações e Usuários.
 - Os testes de navegador usam dados fictícios e uma API de sessão exclusivamente local nas portas 3100/3101. Não acessam a produção, não habilitam publicação e não alteram autenticação da aplicação.
-- Playwright cobre Home nos dois temas em 390px/1440px, links filtrados, geometria, erros de JavaScript, foco contido, Escape, reabertura e retorno de foco do modal de Canais, movimento reduzido e toast móvel. Axe verifica WCAG A/AA nos cenários de Home.
+- Playwright cobre Home nos dois temas em 390px/720px/1440px (hierarquia, alturas iguais por linha, CTA do Go-Live com motivo curto, modal de IA por teclado), links filtrados, geometria, erros de JavaScript, foco contido, Escape, reabertura e retorno de foco do modal de Canais, movimento reduzido e toast móvel. Axe verifica WCAG A/AA nos cenários de Home.
 - Essa cobertura não substitui avaliação manual de leitor de tela, dispositivos físicos, todos os estados com dados reais ou perfil de performance de uma sessão de operação longa. Não declarar certificação WCAG global nem garantia de 60fps com base somente nos testes.
 
 Comandos na raiz:

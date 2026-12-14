@@ -137,6 +137,8 @@ describe('piloto de 48h — status de go-live e allowlist', () => {
     });
     expect(res.body.catalog).toHaveProperty('totalActive');
     expect(res.body.catalog).toHaveProperty('ready100');
+    expect(res.body.expansion).toMatchObject({ target: 10 });
+    expect(typeof res.body.expansion.eligible).toBe('number');
   });
 
   it('start seleciona os SKUs 100% + CRE>70, grava a allowlist e registra o piloto', async () => {

@@ -39,7 +39,11 @@ export interface GoLiveStatus {
   pilot: { active: boolean; startedAt: string | null; skus: string[] };
   gates: { backlogOk: boolean; saneamentoOk: boolean; warehousesOk: boolean };
   canStartPilot: boolean;
+  /** SKUs elegíveis (checklist 100% + CRE > 70) contra a meta de 10 do piloto. */
+  expansion: { eligible: number; newEligible: number; target: number };
 }
+
+export const PILOT_TARGET_SKUS = 10;
 
 let envFileOverride: string | null = null;
 
@@ -75,7 +79,7 @@ function persistEnvVar(key: string, value: string): void {
 }
 
 export async function getGoLiveStatus(): Promise<GoLiveStatus> {
-  const [catalog, suggestions, saneamento, kits, warehouses, pilot] = await Promise.all([
+  const [catalog, suggestions, saneamento, kits, warehouses, pilot, eligible] = await Promise.all([
     query<{ total: number; avg: string | null; ready: number }>(
       `${DISPLAY_VARIANT_CTE}
        SELECT count(*)::int AS total,
@@ -114,6 +118,7 @@ export async function getGoLiveStatus(): Promise<GoLiveStatus> {
     query<{ id: string; started_at: Date | string; skus: unknown }>(
       `SELECT id::text, started_at, skus FROM pilot_runs WHERE status = 'active' ORDER BY started_at DESC LIMIT 1`
     ),
+    selectPilotSkus(PILOT_TARGET_SKUS),
   ]);
 
   const totalActive = catalog.rows[0]?.total ?? 0;
@@ -125,6 +130,8 @@ export async function getGoLiveStatus(): Promise<GoLiveStatus> {
   const pendingFragile = saneamento.rows[0]?.fragile ?? 0;
   const unclassified = warehouses.rows[0]?.c ?? 0;
   const activeRun = pilot.rows[0];
+  const pilotSkus = Array.isArray(activeRun?.skus) ? (activeRun.skus as string[]) : [];
+  const currentSkus = new Set(pilotSkus);
 
   const gates = {
     backlogOk: totalActive === 0 ? true : backlog / totalActive <= 0.1,
@@ -146,10 +153,15 @@ export async function getGoLiveStatus(): Promise<GoLiveStatus> {
     pilot: {
       active: Boolean(activeRun),
       startedAt: activeRun ? new Date(activeRun.started_at).toISOString() : null,
-      skus: Array.isArray(activeRun?.skus) ? (activeRun.skus as string[]) : [],
+      skus: pilotSkus,
     },
     gates,
     canStartPilot: gates.backlogOk && gates.saneamentoOk && gates.warehousesOk && !activeRun,
+    expansion: {
+      eligible: eligible.length,
+      newEligible: eligible.filter((row) => !currentSkus.has(row.erp_sku)).length,
+      target: PILOT_TARGET_SKUS,
+    },
   };
 }
 

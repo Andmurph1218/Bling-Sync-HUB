@@ -30,8 +30,22 @@ const home = {
   gaps: { missingSku: 10, missingCover: 3000, missingNcm: 300, missingCategory: 32000 },
   categoryCoverage: { productsWithErpCategory: 32841, referencedCategories: 170, linkedReferencedCategories: 11, unlinkedReferencedCategories: 159, nuvemshopMappings: 98, mappedProducts: 853 },
   readiness: { averageScore: 68, readyToPublish: 120 },
-  activeChannels: [{ id: 'nuvemshop', name: 'Nuvemshop', connected: true, enabled: true, statusLabel: 'Conectado', linkedCount: 80 }],
+  activeChannels: [
+    { id: 'nuvemshop', name: 'Nuvemshop', connected: true, enabled: true, statusLabel: 'Conectado', linkedCount: 80 },
+    { id: 'mercadolivre', name: 'Mercado Livre', connected: false, enabled: false, statusLabel: 'Pausado', linkedCount: 0, pausedReason: 'Canal desligado no HUB até nova autorização da operação.' },
+  ],
   linkedNuvemshop: 80, channels: [], livePublishing: false,
+};
+const aiBacklogFixture = { totalActive: 32853, missingNcm: 300, missingDescription: 20000, pendingSuggestions: 2608, backlog: 22532, progressPct: 31 };
+const pilotFixture = {
+  catalog: { totalActive: 32853, avgCompleteness: 68, ready100: 120 },
+  ai: { backlog: 22532, pendingSuggestions: 2608, progressPct: 31 },
+  saneamento: { openDuplicates: 41, pendingFragile: 0 },
+  kitsRemaining: 5, warehousesUnclassified: 0, livePublishing: true,
+  pilot: { active: true, startedAt: '2026-12-14T03:54:49Z', skus: ['ATL-389'] },
+  gates: { backlogOk: false, saneamentoOk: false, warehousesOk: true },
+  canStartPilot: false,
+  expansion: { eligible: 1, newEligible: 0, target: 10 },
 };
 
 const categoryAudit = {
@@ -51,6 +65,8 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
     if (path === '/auth/me') data = { user: { id: 'ui-test', name: 'Operador de teste', email: 'ui@example.test', roles: ['admin'], permissions: [] } };
     else if (path === '/api/dashboard/operational-state') data = operational;
     else if (path === '/api/catalog/home') data = home;
+    else if (path === '/api/ai/backlog') data = aiBacklogFixture;
+    else if (path === '/api/pilot/status') data = pilotFixture;
     else if (path === '/api/admin/sync-status') data = { status: 'idle', total: 0, processed: 0 };
     else if (path === '/api/duplicates') data = { total: 0, items: [] };
     else if (path === '/api/integrations/channels') data = { catalogMode: { badge: 'Shadow' }, channels: [], warehouses: [] };
@@ -115,7 +131,7 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
 }
 
 for (const theme of ['light', 'dark'] as const) {
-  for (const width of [390, 1440]) {
+  for (const width of [390, 720, 1440]) {
     test(`dashboard ${theme} ${width}px: dados, links e geometria`, async ({ page }) => {
       await page.setViewportSize({ width, height: 1000 });
       await fixtures(page, theme);
@@ -123,17 +139,47 @@ for (const theme of ['light', 'dark'] as const) {
       page.on('pageerror', (error) => errors.push(error.message));
       await page.goto(base);
       await expect(page.getByRole('heading', { name: 'Visão Geral' })).toBeVisible();
-      await expect(page.locator('article').filter({ hasText: 'Total no catálogo' })).toContainText('32.853');
-      await expect(page.getByRole('link', { name: /Sem SKU/ }).first()).toHaveAttribute('href', '/catalogo?pendencia=sku');
-      await expect(page.getByText('Maior gargalo')).toBeVisible();
-      const categoryHelp = page.getByText(/32\.841 produtos possuem categoria no Bling/);
-      await expect(categoryHelp).toBeVisible();
-      await expect(categoryHelp).toContainText('11 das 170 categorias');
+
+      // Hierarquia: KPI principal + 3 secundários.
+      const hero = page.getByRole('region', { name: 'Saúde do catálogo' });
+      await expect(hero).toContainText('68%');
+      await expect(hero).toContainText('120 produtos prontos para vender · meta 80%');
+      const catalog = page.getByRole('region', { name: 'Catálogo ativo' });
+      await expect(catalog).toContainText('32.853');
+      await expect(catalog).toContainText('40.000 variações');
+      await expect(catalog.locator('span[aria-hidden="true"]').last()).toHaveText('32.853');
+      const backlog = page.getByRole('region', { name: 'Backlog de IA' });
+      await expect(backlog).toContainText('22.532');
+      await expect(backlog.getByRole('link', { name: /2\.608 sugestões aguardando aprovação/ })).toHaveAttribute('href', '/problemas?filtro=aprovacao-ia');
+      const channelsCard = page.getByRole('region', { name: 'Canais' });
+      await expect(channelsCard).toContainText('vinculados na Nuvemshop');
+      await expect(channelsCard.getByRole('button', { name: 'Por que Mercado Livre está pausado?' })).toBeVisible();
+
+      // Mesma linha do grid → mesma altura.
+      const boxes = await Promise.all([catalog, backlog, channelsCard].map((card) => card.boundingBox()));
+      for (const box of boxes) {
+        for (const other of boxes) {
+          if (box && other && Math.abs(box.y - other.y) < 1) expect(Math.abs(box.height - other.height)).toBeLessThan(1);
+        }
+      }
+
+      // Go-Live: checklist compacto + um CTA com motivo curto.
+      const goLive = page.getByRole('region', { name: 'Go-Live' });
+      await expect(goLive.getByRole('list', { name: 'Checklist de go-live' }).getByRole('listitem')).toHaveCount(5);
+      await expect(goLive.getByRole('link', { name: 'Aprovar sugestões (2.608)' })).toHaveAttribute('href', '/problemas?filtro=aprovacao-ia');
+      await expect(goLive).toContainText('Expansão: faltam 9 SKUs com CRE > 70');
+
+      // Funil sem badge, com a maior perda numa linha discreta.
+      await expect(page.getByRole('link', { name: /Com SKU válido/ })).toHaveAttribute('href', '/catalogo?pendencia=sku');
+      await expect(page.getByText('Maior gargalo')).toHaveCount(0);
+      await expect(page.getByText(/Maior perda:/)).toContainText('32.000 sem categoria');
+      const categoryHelp = page.getByText(/11 de 170 categorias vinculadas/);
       await expect(categoryHelp).toContainText('Multiloja do Bling');
-      await expect(categoryHelp).toContainText('159 categorias pendentes');
+      await expect(categoryHelp).toContainText('159 pendentes');
+      await expect(page.getByRole('region', { name: 'Ações recomendadas' }).getByRole('button', { name: /Enriquecer com IA/ })).toBeVisible();
+
       await expect(page.locator('html')).toHaveClass(theme === 'dark' ? /dark/ : /light/);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await expect(page.locator('article').filter({ hasText: 'Total no catálogo' }).locator('span[aria-hidden="true"]').last()).toHaveText('32.853');
       const accessibility = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
       expect(accessibility.violations.map((issue) => ({ id: issue.id, nodes: issue.nodes.map((node) => ({ target: node.target, summary: node.failureSummary })) }))).toEqual([]);
       await page.screenshot({ path: `test-results/dashboard-${theme}-${width}.png`, fullPage: true });
@@ -320,13 +366,38 @@ test('movimento reduzido: barras instantâneas e toast responsivo', async ({ pag
   await page.goto(base);
   await expect(page.getByRole('heading', { name: 'Visão Geral' })).toBeVisible();
   expect(await page.locator('.ui-progress').first().evaluate((element) => getComputedStyle(element).transitionDuration)).toBe('0s');
-  await page.getByRole('button', { name: 'Enriquecer Catálogo', exact: true }).click();
-  const notification = page.locator('[data-sonner-toast]').filter({ hasText: 'Enriquecimento iniciado' });
+  await page.getByRole('button', { name: 'Copiar imagens e NCM do ERP', exact: true }).click();
+  const notification = page.locator('[data-sonner-toast]').filter({ hasText: 'Cópia de imagens e NCM do ERP iniciada' });
   await expect(notification).toBeVisible();
   const box = await notification.boundingBox();
   expect(box!.x).toBeGreaterThanOrEqual(0);
   expect(box!.x + box!.width).toBeLessThanOrEqual(390);
   await page.screenshot({ path: 'test-results/toast-mobile.png', fullPage: true });
+});
+
+test('dashboard: ações por teclado — modal de IA confirma com Enter, Escape devolve o foco', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await fixtures(page, 'dark');
+  await page.goto(base);
+  const trigger = page.getByRole('region', { name: 'Ações recomendadas' }).getByRole('button', { name: /Enriquecer com IA/ });
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Enriquecer com IA' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('~US$ 1,50');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+
+  await trigger.click();
+  const enqueue = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/ai/enrich-batch-catalog' && req.method() === 'POST');
+  await page.getByRole('button', { name: 'Confirmar e iniciar', exact: true }).click();
+  await enqueue;
+  await expect(page.locator('[data-sonner-toast]').filter({ hasText: '5.000 produtos enviados para a IA' })).toBeVisible();
+
+  const cta = page.getByRole('region', { name: 'Go-Live' }).getByRole('link', { name: 'Aprovar sugestões (2.608)' });
+  await cta.focus();
+  await expect(cta).toBeFocused();
 });
 
 for (const theme of ['light', 'dark'] as const) {
