@@ -370,6 +370,27 @@ describe('fila e rotas de enriquecimento por IA', () => {
     });
   });
 
+  it('aprovar espelha peso em kg e dimensões em cm (sugestão vem em g e mm)', async () => {
+    const productId = await insertProduct({ erpId: '925', sku: 'UNI-1', name: 'Unidades' });
+    await query(
+      `INSERT INTO product_variants (master_product_id, erp_sku, is_default, price, stock) VALUES ($1, 'UNI-1', true, 10, 1)`,
+      [productId]
+    );
+    const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);
+    const res = await request(app)
+      .post(`/api/admin/ai/suggestions/${suggestionId}/approve`)
+      .set('Cookie', cookies.get('admin')!);
+    expect(res.status).toBe(200);
+    const variant = await query<{ net_weight: string; width: string; height: string; depth: string }>(
+      `SELECT net_weight::text, width::text, height::text, depth::text FROM product_variants WHERE erp_sku = 'UNI-1'`
+    );
+    // fakeService sugere 500 g e 100x50x25 mm → 0,5 kg e 10 × 5 × 2,5 cm (mesma unidade do Bling).
+    expect(Number(variant.rows[0].net_weight)).toBe(0.5);
+    expect(Number(variant.rows[0].width)).toBe(10);
+    expect(Number(variant.rows[0].height)).toBe(5);
+    expect(Number(variant.rows[0].depth)).toBe(2.5);
+  });
+
   it('Redis indisponível na aprovação devolve 503 amigável e mantém pendente', async () => {
     const productId = await insertProduct({ erpId: '921', sku: 'APR-2', name: 'Cota' });
     const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);

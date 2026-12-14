@@ -26,6 +26,14 @@ export interface SuggestionRow {
   created_at: string;
 }
 
+export function gramsToKg(grams: number): number {
+  return Math.round(grams) / 1000;
+}
+
+export function mmToCm(mm: number): number {
+  return Math.round(mm) / 10;
+}
+
 export async function findSuggestion(id: string): Promise<SuggestionRow | null> {
   const rows = await query<SuggestionRow>(
     `SELECT s.id::text AS id, s.product_id::text AS product_id, mp.erp_id,
@@ -145,16 +153,17 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
       );
     }
     // Peso/dimensões/EAN ficam na variante (default ou a primeira ativa).
+    // A sugestão vem em g e mm; a variante guarda como o Bling: kg e cm.
     if (suggestion.suggested_weight || suggestion.suggested_dimensions?.trim() || suggestion.suggested_ean?.trim()) {
       const dims = suggestion.suggested_dimensions?.match(/^(\d{1,4})\s*[x×]\s*(\d{1,4})\s*[x×]\s*(\d{1,4})$/);
       const sets: string[] = [];
       const params: unknown[] = [];
       if (suggestion.suggested_weight && suggestion.suggested_weight > 0) {
-        params.push(suggestion.suggested_weight);
+        params.push(gramsToKg(suggestion.suggested_weight));
         sets.push(`net_weight = $${params.length}`);
       }
       if (dims) {
-        params.push(Number(dims[1]), Number(dims[2]), Number(dims[3]));
+        params.push(mmToCm(Number(dims[1])), mmToCm(Number(dims[2])), mmToCm(Number(dims[3])));
         const base = params.length - 2;
         sets.push(`width = $${base}`, `height = $${base + 1}`, `depth = $${base + 2}`);
       }

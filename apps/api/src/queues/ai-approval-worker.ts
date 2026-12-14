@@ -127,16 +127,42 @@ export async function enqueueApprovalBatch(
     return { batchId, queued: pending.length, skipped };
   }
 
-  for (let start = 0; start < pending.length; start += ENQUEUE_CHUNK) {
-    for (const suggestionId of pending.slice(start, start + ENQUEUE_CHUNK)) {
-      await getAiApprovalQueue().add(
-        'approve',
-        { batchId, suggestionId, reviewerId },
-        { jobId: `ai-approve-${suggestionId}`, removeOnComplete: 50, removeOnFail: 50, attempts: 1 }
-      );
+  await addApprovalJobs(pending.map((suggestionId) => ({ batchId, suggestionId, reviewerId })));
+  return { batchId, queued: pending.length, skipped };
+}
+
+/**
+ * O jobId inclui o lote: um id só por sugestão colidia com jobs concluídos de
+ * lotes anteriores (o BullMQ ignora `add` de id existente) e o item ficava
+ * 'queued' para sempre. A deduplicação entre lotes é a do banco (itens 'queued'
+ * em lote 'running' não entram de novo).
+ */
+async function addApprovalJobs(jobs: AiApprovalJob[]): Promise<void> {
+  for (let start = 0; start < jobs.length; start += ENQUEUE_CHUNK) {
+    for (const job of jobs.slice(start, start + ENQUEUE_CHUNK)) {
+      await getAiApprovalQueue().add('approve', job, {
+        jobId: `ai-approve-${job.batchId}-${job.suggestionId}`,
+        removeOnComplete: 50,
+        removeOnFail: 50,
+        attempts: 1,
+      });
     }
   }
-  return { batchId, queued: pending.length, skipped };
+}
+
+/**
+ * Ao subir o worker: reenfileira itens ainda 'queued' de lotes 'running'
+ * (restart no meio do lote ou job perdido). Idempotente pelo jobId do lote.
+ */
+export async function requeueOrphanApprovalItems(): Promise<number> {
+  const rows = await query<{ batch_id: string; suggestion_id: string; created_by: string | null }>(
+    `SELECT i.batch_id::text AS batch_id, i.suggestion_id::text AS suggestion_id, b.created_by::text AS created_by
+     FROM ai_approval_batch_items i
+     JOIN ai_approval_batches b ON b.id = i.batch_id
+     WHERE i.status = 'queued' AND b.status = 'running'`
+  );
+  await addApprovalJobs(rows.rows.map((row) => ({ batchId: row.batch_id, suggestionId: row.suggestion_id, reviewerId: row.created_by })));
+  return rows.rows.length;
 }
 
 /** Status do lote para o polling da UI; inclui as últimas falhas com SKU. */
@@ -228,5 +254,14 @@ export function startAiApprovalWorker(): Worker<AiApprovalJob> {
   worker.on('failed', (job, error) => {
     logger.error('Job de aprovação de IA falhou', { jobId: job?.id, error: error.message });
   });
+  void requeueOrphanApprovalItems()
+    .then((count) => {
+      if (count > 0) logger.info('ia aprovação: itens órfãos reenfileirados', { count });
+    })
+    .catch((error: unknown) => {
+      logger.error('Não foi possível reenfileirar itens de aprovação', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   return worker;
 }

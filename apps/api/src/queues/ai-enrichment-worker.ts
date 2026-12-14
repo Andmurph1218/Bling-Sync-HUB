@@ -364,11 +364,12 @@ export async function processAiEnrichmentJob(
   const missingEan = !product.ean?.trim();
   if (missingWeight || missingDims || missingBrand || missingEan) {
     attributes = await tryStep('attributes', () =>
+      // A variante guarda kg/cm (como o Bling); a IA trabalha em g/mm.
       service.suggestMissingAttributes(name, {
-        weight: product.weight,
+        weight: product.weight ? Math.round(Number(product.weight) * 1000) : product.weight,
         dimensions:
           !missingDims && product.width && product.height && product.depth
-            ? `${product.width}x${product.height}x${product.depth}`
+            ? `${Math.round(Number(product.width) * 10)}x${Math.round(Number(product.height) * 10)}x${Math.round(Number(product.depth) * 10)}`
             : null,
         brand: product.brand,
         ean: product.ean,
