@@ -3,7 +3,7 @@ import { Redis } from 'ioredis';
 import { env } from '../config/env.js';
 import { query, withTransaction } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
-import { approveSuggestion } from '../services/ai-approval.service.js';
+import { approveSuggestion, resendDescription } from '../services/ai-approval.service.js';
 
 export const AI_APPROVAL_QUEUE_NAME = 'ai-approval-queue';
 /** 3 PATCHes/s no Bling — a mesma cota das leituras (bling:rate_limit). */
@@ -12,10 +12,15 @@ export const AI_APPROVAL_WORKER_CONCURRENCY = 3;
 /** Enfileira em blocos para não escrever milhares de jobs no Redis de uma vez. */
 const ENQUEUE_CHUNK = 50;
 
+/** Lote de reenvio de descrição (tab do lote = 'resend'). */
+export const RESEND_TAB = 'resend';
+
 interface AiApprovalJob {
   batchId: string;
   suggestionId: string;
   reviewerId: string | null;
+  /** 'resend' = só descricaoComplementar de sugestão já aprovada. */
+  mode?: 'approve' | 'resend';
 }
 
 let queue: Queue<AiApprovalJob> | null = null;
@@ -40,7 +45,8 @@ export function getAiApprovalQueue(): Queue<AiApprovalJob> {
 export async function processApprovalItem(job: AiApprovalJob): Promise<{ ok: boolean; error: string | null }> {
   let error: string | null = null;
   try {
-    await approveSuggestion(job.suggestionId, job.reviewerId);
+    if (job.mode === 'resend') await resendDescription(job.suggestionId);
+    else await approveSuggestion(job.suggestionId, job.reviewerId);
   } catch (cause) {
     error = cause instanceof Error ? cause.message : String(cause);
   }
@@ -98,8 +104,59 @@ export async function enqueueApprovalBatch(
     const lockedIds = new Set(locked.rows.map((row) => row.id));
     pending = rows.rows.map((row) => row.id).filter((id) => !lockedIds.has(id));
   }
-  const skipped = suggestionIds.length - pending.length;
+  return createBatch(pending, suggestionIds.length - pending.length, tab, reviewerId, 'approve');
+}
 
+/**
+ * Lote de reenvio: sugestões aprovadas marcadas 'needs_resend' com descrição.
+ * `ids` restringe (teste em poucos produtos); sem ids, pega até `limit`.
+ * Itens já 'queued' em lote 'running' não entram de novo.
+ */
+export async function enqueueResendBatch(
+  options: { ids?: string[]; limit?: number },
+  reviewerId: string | null
+): Promise<{ batchId: string; queued: number; skipped: number }> {
+  const params: unknown[] = [];
+  let filter = '';
+  if (options.ids?.length) {
+    params.push(options.ids);
+    filter = `AND s.id::text = ANY($${params.length}::text[])`;
+  }
+  params.push(Math.max(1, Math.min(20_000, Math.floor(options.limit ?? 20_000))));
+  const rows = await query<{ id: string }>(
+    `SELECT s.id::text AS id
+     FROM ai_enrichment_suggestions s
+     WHERE s.status = 'approved' AND s.bling_sync_status = 'needs_resend'
+       AND s.suggested_description IS NOT NULL AND trim(s.suggested_description) <> ''
+       ${filter}
+     ORDER BY s.reviewed_at
+     LIMIT $${params.length}`,
+    params
+  );
+  const candidates = rows.rows.map((row) => row.id);
+  let lockedIds = new Set<string>();
+  if (candidates.length > 0) {
+    const locked = await query<{ id: string }>(
+      `SELECT i.suggestion_id::text AS id
+       FROM ai_approval_batch_items i
+       JOIN ai_approval_batches b ON b.id = i.batch_id
+       WHERE i.status = 'queued' AND b.status = 'running' AND i.suggestion_id::text = ANY($1::text[])`,
+      [candidates]
+    );
+    lockedIds = new Set(locked.rows.map((row) => row.id));
+  }
+  const pending = candidates.filter((id) => !lockedIds.has(id));
+  const requested = options.ids?.length ?? candidates.length;
+  return createBatch(pending, requested - pending.length, RESEND_TAB, reviewerId, 'resend');
+}
+
+async function createBatch(
+  pending: string[],
+  skipped: number,
+  tab: string | null,
+  reviewerId: string | null,
+  mode: 'approve' | 'resend'
+): Promise<{ batchId: string; queued: number; skipped: number }> {
   const batch = await query<{ id: string }>(
     `INSERT INTO ai_approval_batches (tab, total, created_by)
      VALUES ($1, $2, $3) RETURNING id::text AS id`,
@@ -122,12 +179,12 @@ export async function enqueueApprovalBatch(
 
   if (process.env.VITEST === 'true') {
     for (const suggestionId of pending) {
-      await processApprovalItem({ batchId, suggestionId, reviewerId });
+      await processApprovalItem({ batchId, suggestionId, reviewerId, mode });
     }
     return { batchId, queued: pending.length, skipped };
   }
 
-  await addApprovalJobs(pending.map((suggestionId) => ({ batchId, suggestionId, reviewerId })));
+  await addApprovalJobs(pending.map((suggestionId) => ({ batchId, suggestionId, reviewerId, mode })));
   return { batchId, queued: pending.length, skipped };
 }
 
@@ -155,13 +212,18 @@ async function addApprovalJobs(jobs: AiApprovalJob[]): Promise<void> {
  * (restart no meio do lote ou job perdido). Idempotente pelo jobId do lote.
  */
 export async function requeueOrphanApprovalItems(): Promise<number> {
-  const rows = await query<{ batch_id: string; suggestion_id: string; created_by: string | null }>(
-    `SELECT i.batch_id::text AS batch_id, i.suggestion_id::text AS suggestion_id, b.created_by::text AS created_by
+  const rows = await query<{ batch_id: string; suggestion_id: string; created_by: string | null; tab: string | null }>(
+    `SELECT i.batch_id::text AS batch_id, i.suggestion_id::text AS suggestion_id, b.created_by::text AS created_by, b.tab
      FROM ai_approval_batch_items i
      JOIN ai_approval_batches b ON b.id = i.batch_id
      WHERE i.status = 'queued' AND b.status = 'running'`
   );
-  await addApprovalJobs(rows.rows.map((row) => ({ batchId: row.batch_id, suggestionId: row.suggestion_id, reviewerId: row.created_by })));
+  await addApprovalJobs(rows.rows.map((row) => ({
+    batchId: row.batch_id,
+    suggestionId: row.suggestion_id,
+    reviewerId: row.created_by,
+    mode: row.tab === RESEND_TAB ? 'resend' : 'approve',
+  })));
   return rows.rows.length;
 }
 

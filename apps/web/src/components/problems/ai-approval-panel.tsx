@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, Sparkles, X } from 'lucide-react';
-import { apiFetch } from '../../utils/api-client';
+import { Check, ChevronLeft, ChevronRight, Download, Sparkles, X } from 'lucide-react';
+import { API_BASE_URL, apiFetch } from '../../utils/api-client';
 
 export interface AiSuggestion {
   id: string;
@@ -206,6 +206,22 @@ export function AiApprovalPanel({
       onNotice('Não foi possível rejeitar a sugestão.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  /** Pais "com variações" sem variação: o Bling recusa o PATCH; o operador corrige no Bling. */
+  const downloadEmptyParents = async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/admin/catalog/empty-variation-parents.csv`, { credentials: 'include' });
+      if (!response.ok) throw new Error('csv_failed');
+      const url = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'pais-sem-variacoes.csv';
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      onNotice('Não foi possível baixar a lista de produtos sem variações.');
     }
   };
 
@@ -514,10 +530,20 @@ export function AiApprovalPanel({
         </nav>
       )}
 
-      <p className="flex items-center gap-1.5 text-[11px] text-text-muted">
-        <Sparkles className="h-3 w-3" aria-hidden="true" />
-        Sugestões geradas por {items[0]?.model || 'IA'}. A aprovação grava no Bling pelo limitador de cota (3 req/s).
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-text-muted">
+        <p className="flex items-center gap-1.5">
+          <Sparkles className="h-3 w-3" aria-hidden="true" />
+          Sugestões geradas por {items[0]?.model || 'IA'}. A aprovação grava no Bling pelo limitador de cota (3 req/s); SEO fica só no HUB.
+        </p>
+        <button
+          type="button"
+          onClick={() => void downloadEmptyParents()}
+          className="inline-flex min-h-0 items-center gap-1.5 font-semibold text-text-muted underline-offset-2 hover:text-text-primary hover:underline"
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden />
+          Produtos com variações sem variação (CSV)
+        </button>
+      </div>
     </div>
   );
 }

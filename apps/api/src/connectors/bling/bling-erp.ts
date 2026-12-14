@@ -50,10 +50,6 @@ export interface ErpProductUpdateInput {
   ncm?: string;
   /** 'A' ativo / 'I' inativo no Bling. Só vai quando o admin pede explicitamente. */
   status?: 'A' | 'I';
-  /** SEO: tags/keywords do produto. */
-  tags?: string[];
-  metaDescription?: string;
-  slug?: string;
   /** Peso líquido em gramas. */
   weight?: number;
   /** "LxAxP" em mm (ex: "100x50x25"). */
@@ -579,17 +575,18 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
     if (res.status >= 400) throw new ErpRejectedError(blingRejectionMessage(res.data, res.status));
   }
 
+  /**
+   * Corpo segue o ProdutosDadosPatchDTO oficial: a descrição longa é
+   * `descricaoComplementar` (o mesmo campo que o sync lê) e não existe `seo`
+   * no produto — tags/meta/slug ficam só no HUB. Nunca envia `variacoes`,
+   * `preco` ou `estoque`: o PATCH é parcial e o comercial é soberania do ERP.
+   */
   async update(externalId: string, data: ErpProductUpdateInput): Promise<void> {
     const body: Record<string, unknown> = {};
     if (data.title?.trim()) body.nome = data.title.trim();
-    if (data.description?.trim()) body.descricao = data.description;
+    if (data.description?.trim()) body.descricaoComplementar = data.description;
     if (data.ncm?.trim()) body.tributacao = { ncm: data.ncm.replace(/\D/g, '').slice(0, 8) };
     if (data.status === 'A' || data.status === 'I') body.situacao = data.status;
-    const seo: Record<string, unknown> = {};
-    if (data.tags && data.tags.length > 0) seo.tags = data.tags.map((tag) => tag.trim()).filter(Boolean);
-    if (data.metaDescription?.trim()) seo.metaDescription = data.metaDescription.trim();
-    if (data.slug?.trim()) seo.slug = data.slug.trim();
-    if (Object.keys(seo).length > 0) body.seo = seo;
     if (typeof data.weight === 'number' && data.weight > 0) body.pesoLiquido = data.weight / 1000;
     const dims = data.dimensions?.match(/^(\d{1,4})\s*[x×]\s*(\d{1,4})\s*[x×]\s*(\d{1,4})$/);
     if (dims) body.dimensoes = { largura: Number(dims[1]) / 10, altura: Number(dims[2]) / 10, profundidade: Number(dims[3]) / 10 };
@@ -778,9 +775,6 @@ export class BlingErpConnector implements ErpConnector {
       data.description?.trim() ||
       data.ncm?.trim() ||
       data.status ||
-      (data.tags?.length ?? 0) > 0 ||
-      data.metaDescription?.trim() ||
-      data.slug?.trim() ||
       (data.weight ?? 0) > 0 ||
       data.dimensions?.trim() ||
       data.brand?.trim() ||

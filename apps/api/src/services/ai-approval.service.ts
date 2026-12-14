@@ -24,6 +24,26 @@ export interface SuggestionRow {
   model: string;
   status: string;
   created_at: string;
+  bling_sync_status?: string | null;
+  erp_format?: string | null;
+  erp_variations?: unknown;
+}
+
+export const EMPTY_VARIATION_PARENT_MESSAGE =
+  'Produto com variações sem nenhuma variação no Bling: corrija no Bling (mude para Simples ou cadastre as variações).';
+
+/**
+ * O Bling recusa qualquer PATCH num pai "com variações" que não tem variação
+ * ("Obrigatório informar as variações do produto"). Detectamos pelo snapshot
+ * local — zero chamada ao ERP. Snapshot sem a chave `variacoes` não bloqueia.
+ */
+function assertWritableInErp(suggestion: SuggestionRow): void {
+  const variations = typeof suggestion.erp_variations === 'string'
+    ? (JSON.parse(suggestion.erp_variations) as unknown)
+    : suggestion.erp_variations;
+  if (suggestion.erp_format === 'V' && Array.isArray(variations) && variations.length === 0) {
+    throw Object.assign(new Error(EMPTY_VARIATION_PARENT_MESSAGE), { statusCode: 422 });
+  }
 }
 
 export function gramsToKg(grams: number): number {
@@ -32,6 +52,15 @@ export function gramsToKg(grams: number): number {
 
 export function mmToCm(mm: number): number {
   return Math.round(mm) / 10;
+}
+
+async function writableErp() {
+  await loadConnectors();
+  const erp = activeErpConnector();
+  if (!erp.updateProductData) {
+    throw Object.assign(new Error('O ERP ativo não aceita escrita de cadastro.'), { statusCode: 501 });
+  }
+  return erp;
 }
 
 export async function findSuggestion(id: string): Promise<SuggestionRow | null> {
@@ -43,7 +72,9 @@ export async function findSuggestion(id: string): Promise<SuggestionRow | null> 
             s.suggested_tags, s.suggested_meta_description, s.suggested_slug,
             s.suggested_weight, s.suggested_dimensions, s.suggested_brand, s.suggested_ean,
             s.attributes_justification,
-            s.model, s.status, s.created_at
+            s.model, s.status, s.created_at, s.bling_sync_status,
+            mp.last_bling_snapshot->>'formato' AS erp_format,
+            mp.last_bling_snapshot->'variacoes' AS erp_variations
      FROM ai_enrichment_suggestions s
      INNER JOIN master_products mp ON mp.id = s.product_id
      WHERE s.id = $1
@@ -82,19 +113,14 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
   if (!hasContent) {
     throw Object.assign(new Error('A sugestão não tem conteúdo para gravar.'), { statusCode: 422 });
   }
+  assertWritableInErp(suggestion);
 
-  await loadConnectors();
-  const erp = activeErpConnector();
-  if (!erp.updateProductData) {
-    throw Object.assign(new Error('O ERP ativo não aceita escrita de cadastro.'), { statusCode: 501 });
-  }
-  await erp.updateProductData(suggestion.erp_id, {
+  // SEO (tags/meta/slug) não existe no produto do Bling v3: fica só no espelho do HUB.
+  const erp = await writableErp();
+  await erp.updateProductData!(suggestion.erp_id, {
     ncm: suggestion.suggested_ncm ?? undefined,
     description: suggestion.suggested_description ?? undefined,
     title: suggestion.suggested_name ?? undefined,
-    tags: tags ?? undefined,
-    metaDescription: suggestion.suggested_meta_description ?? undefined,
-    slug: suggestion.suggested_slug ?? undefined,
     weight: suggestion.suggested_weight ?? undefined,
     dimensions: suggestion.suggested_dimensions ?? undefined,
     brand: suggestion.suggested_brand ?? undefined,
@@ -184,4 +210,30 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
     }
   });
   return { id, approved: true };
+}
+
+/**
+ * Reenvio da descrição de uma sugestão já aprovada que nunca chegou ao Bling
+ * (o PATCH antigo usava `descricao`, campo inexistente). Manda só
+ * `descricaoComplementar`: nome/NCM/marca já foram aplicados e não são regravados.
+ * Pai com variações vazio falha sem PATCH e continua 'needs_resend'.
+ */
+export async function resendDescription(id: string): Promise<{ id: string; resent: true }> {
+  const suggestion = await findSuggestion(id);
+  if (!suggestion) throw Object.assign(new Error('Sugestão não encontrada.'), { statusCode: 404 });
+  if (suggestion.status !== 'approved' || suggestion.bling_sync_status !== 'needs_resend') {
+    throw Object.assign(new Error('A sugestão não está marcada para reenvio.'), { statusCode: 409 });
+  }
+  if (!suggestion.suggested_description?.trim()) {
+    throw Object.assign(new Error('A sugestão não tem descrição para reenviar.'), { statusCode: 422 });
+  }
+  assertWritableInErp(suggestion);
+  const erp = await writableErp();
+  await erp.updateProductData!(suggestion.erp_id, { description: suggestion.suggested_description });
+  await query(
+    `UPDATE ai_enrichment_suggestions SET bling_sync_status = 'resent', bling_synced_at = now()
+     WHERE id = $1 AND bling_sync_status = 'needs_resend'`,
+    [id]
+  );
+  return { id, resent: true };
 }

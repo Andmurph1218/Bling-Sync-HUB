@@ -108,4 +108,24 @@ describe('sync não pisa em webhook mais novo nem zera preço ausente', () => {
     );
     expect(Number(stored.rows[0]?.stock)).toBe(4);
   });
+
+  it('descrição da IA aguardando reenvio (needs_resend) não é sobrescrita pelo sync/webhook', async () => {
+    await upsertCatalogProductFromBlingPayload(product({ id: 777, codigo: 'RES-1', descricaoComplementar: '' } as Partial<InboundProduct>));
+    const mp = await query<{ id: string }>(`SELECT id FROM master_products WHERE erp_id = '777'`);
+    await query(`UPDATE master_products SET description = '<p>Descrição da IA</p>' WHERE id = $1`, [mp.rows[0]!.id]);
+    await query(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_description, status, bling_sync_status)
+       VALUES ($1, '<p>Descrição da IA</p>', 'approved', 'needs_resend')`,
+      [mp.rows[0]!.id]
+    );
+    await upsertCatalogProductFromBlingPayload(product({ id: 777, codigo: 'RES-1', descricaoComplementar: '', dataAlteracao: '2099-01-01T00:00:00.000Z' } as Partial<InboundProduct>));
+    const kept = await query<{ description: string }>(`SELECT description FROM master_products WHERE erp_id = '777'`);
+    expect(kept.rows[0]?.description).toBe('<p>Descrição da IA</p>');
+
+    // Depois do reenvio, o Bling volta a ser a fonte: o sync aplica o que vier do ERP.
+    await query(`UPDATE ai_enrichment_suggestions SET bling_sync_status = 'resent' WHERE suggested_description = '<p>Descrição da IA</p>'`);
+    await upsertCatalogProductFromBlingPayload(product({ id: 777, codigo: 'RES-1', descricaoComplementar: '<p>Descrição do Bling</p>', dataAlteracao: '2099-02-01T00:00:00.000Z' } as Partial<InboundProduct>));
+    const synced = await query<{ description: string }>(`SELECT description FROM master_products WHERE erp_id = '777'`);
+    expect(synced.rows[0]?.description).toBe('<p>Descrição do Bling</p>');
+  });
 });

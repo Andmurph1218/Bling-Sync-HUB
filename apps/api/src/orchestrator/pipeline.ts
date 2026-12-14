@@ -99,6 +99,16 @@ export async function upsertCatalogProduct(
       [p.erp_id]
     );
     const stale = isNewerHubSync(changedAt, previous.rows[0]?.last_bling_sync ?? null);
+    // Descrição aprovada pela IA que ainda não chegou ao Bling ('needs_resend'):
+    // o sync/webhook não pode trocá-la pela descrição vazia/antiga do ERP.
+    const pendingResend = await client.query<{ hit: number }>(
+      `SELECT 1 AS hit FROM ai_enrichment_suggestions s
+       JOIN master_products mp ON mp.id = s.product_id
+       WHERE mp.erp_id = $1 AND s.bling_sync_status = 'needs_resend'
+       LIMIT 1`,
+      [p.erp_id]
+    );
+    const keepLocalDescription = Boolean(pendingResend.rows[0]);
     const prodRes = await client.query<{ id: string }>(
       `INSERT INTO master_products (
          erp_id, erp_sku, ncm, cest, tax_origin, unit, requires_cest,
@@ -115,7 +125,7 @@ export async function upsertCatalogProduct(
              bling_tipo = EXCLUDED.bling_tipo,
              product_format = EXCLUDED.product_format,
              name = EXCLUDED.name,
-             description = EXCLUDED.description,
+             description = CASE WHEN $21 THEN master_products.description ELSE EXCLUDED.description END,
              short_description = EXCLUDED.short_description,
              brand = EXCLUDED.brand,
              category = EXCLUDED.category,
@@ -151,6 +161,7 @@ export async function upsertCatalogProduct(
         stale,
         p.erp_category_id ?? null,
         activeErpId(),
+        keepLocalDescription,
       ]
     );
 

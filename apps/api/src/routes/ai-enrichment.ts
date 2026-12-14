@@ -5,7 +5,7 @@ import { loadConnectors } from '../connectors/load.js';
 import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
 import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch, getAiQueue } from '../queues/ai-enrichment-worker.js';
-import { enqueueApprovalBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
+import { enqueueApprovalBatch, enqueueResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
 import { approveSuggestion } from '../services/ai-approval.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
 
@@ -148,6 +148,78 @@ aiEnrichmentRouter.post('/api/admin/ai/suggestions/approve-batch', admin, async 
     }
     const result = await enqueueApprovalBatch(suggestionIds, tab ?? null, req.user?.id ?? null);
     res.status(202).json({ accepted: true, batchId: result.batchId, queued: result.queued, skipped: result.skipped });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** Quantas descrições aprovadas ainda não chegaram ao Bling e quantas já foram reenviadas. */
+aiEnrichmentRouter.get('/api/admin/ai/resend-descriptions', reader, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rows = await query<{ needs_resend: number; resent: number }>(
+      `SELECT count(*) FILTER (WHERE bling_sync_status = 'needs_resend')::int AS needs_resend,
+              count(*) FILTER (WHERE bling_sync_status = 'resent')::int AS resent
+       FROM ai_enrichment_suggestions WHERE status = 'approved'`
+    );
+    res.json({ needsResend: rows.rows[0]?.needs_resend ?? 0, resent: rows.rows[0]?.resent ?? 0 });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * Reenvio das descrições 'needs_resend' pela ai-approval-queue (3 req/s): só
+ * `descricaoComplementar`. `ids` restringe a poucos itens (validação antes do
+ * lote em massa); sem ids, envia até `limit`. Responde 202 com o batchId.
+ */
+aiEnrichmentRouter.post('/api/admin/ai/resend-descriptions', admin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = z.object({
+      ids: z.array(z.string().uuid()).min(1).max(20_000).optional(),
+      limit: z.number().int().min(1).max(20_000).optional(),
+    }).safeParse(req.body ?? {});
+    if (!body.success) {
+      res.status(400).json({ error: 'invalid_payload', message: 'Envie ids (uuid) ou um limit entre 1 e 20.000.' });
+      return;
+    }
+    if (!body.data.ids && !body.data.limit) {
+      res.status(400).json({ error: 'limit_required', message: 'Informe ids ou limit — o reenvio em massa exige um teto explícito.' });
+      return;
+    }
+    const result = await enqueueResendBatch(body.data, req.user?.id ?? null);
+    res.status(202).json({ accepted: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * CSV dos pais "com variações" sem nenhuma variação no Bling (o ERP recusa o
+ * PATCH). Lista para o operador corrigir no Bling — o HUB não altera `formato`.
+ */
+aiEnrichmentRouter.get('/api/admin/catalog/empty-variation-parents.csv', reader, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rows = await query<{ erp_id: string; erp_sku: string | null; name: string | null; formato: string | null; variacoes: unknown }>(
+      `SELECT mp.erp_id, mp.erp_sku, mp.name,
+              mp.last_bling_snapshot->>'formato' AS formato,
+              mp.last_bling_snapshot->'variacoes' AS variacoes
+       FROM master_products mp
+       WHERE mp.catalog_status = 'active' AND mp.archived_at IS NULL
+         AND mp.last_bling_snapshot->>'formato' = 'V'
+       ORDER BY mp.erp_sku`
+    );
+    const empty = rows.rows.filter((row) => {
+      const list = typeof row.variacoes === 'string' ? JSON.parse(row.variacoes) : row.variacoes;
+      return Array.isArray(list) && list.length === 0;
+    });
+    const cell = (value: string | null) => {
+      const text = (value ?? '').replace(/\r?\n/g, ' ');
+      return /[;"]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+    };
+    const csv = ['erp_id;sku;nome;formato', ...empty.map((row) => [row.erp_id, row.erp_sku, row.name, row.formato].map(cell).join(';'))].join('\r\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="pais-sem-variacoes.csv"');
+    res.status(200).send(`\uFEFF${csv}\r\n`);
   } catch (error) {
     next(error);
   }

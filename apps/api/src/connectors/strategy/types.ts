@@ -135,7 +135,10 @@ export interface ErpConnector {
   pullStockBalances?(externalIds: string[]): Promise<ErpStockBalance[]>;
   listChildIds?(parentId: string): Promise<string[]>;
   createProduct(productData: CreateProductDTO): Promise<{ erp_id: string; stockWarning: string | null }>;
-  /** Escrita parcial no cadastro do ERP (título, descrição, NCM, SEO, atributos). Passa pelo limitador de cota. */
+  /**
+   * Escrita parcial no cadastro do ERP (título, descrição, NCM, atributos). Passa pelo
+   * limitador de cota. SEO (tags/meta/slug) não existe no produto do Bling v3 e fica no HUB.
+   */
   updateProductData?(
     erpId: string,
     data: {
@@ -143,9 +146,6 @@ export interface ErpConnector {
       description?: string;
       ncm?: string;
       status?: 'A' | 'I';
-      tags?: string[];
-      metaDescription?: string;
-      slug?: string;
       weight?: number;
       dimensions?: string;
       brand?: string;

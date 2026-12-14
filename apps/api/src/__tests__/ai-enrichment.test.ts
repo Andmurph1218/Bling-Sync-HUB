@@ -35,7 +35,7 @@ describe('updateProductData — primeira escrita do HUB no ERP', () => {
     expect(reader.calls).toEqual([{
       method: 'PATCH',
       path: '/produtos/77',
-      body: { nome: 'Nome melhor', descricao: '<p>Desc</p>', tributacao: { ncm: '85362000' } },
+      body: { nome: 'Nome melhor', descricaoComplementar: '<p>Desc</p>', tributacao: { ncm: '85362000' } },
     }]);
   });
 
@@ -348,13 +348,16 @@ describe('fila e rotas de enriquecimento por IA', () => {
         ncm: '85362000',
         description: '<p>Descrição rica</p>',
         title: 'Protetor Contra Surtos DPS 150V',
-        tags: ['protetor de surto', 'dps 150v'],
-        slug: 'protetor-surtos-dps-150v',
         weight: 500,
         dimensions: '100x50x25',
         brand: 'JH',
       },
     });
+    // SEO não existe no produto do Bling v3: fica só no HUB.
+    const sent = erpCalls[erpCalls.length - 1].data as Record<string, unknown>;
+    expect(sent).not.toHaveProperty('tags');
+    expect(sent).not.toHaveProperty('slug');
+    expect(sent).not.toHaveProperty('metaDescription');
 
     const mirror = await query<{ ncm: string; ncm_status: string; description: string; status: string }>(
       `SELECT mp.ncm, mp.ncm_status, mp.description, s.status
@@ -368,6 +371,87 @@ describe('fila e rotas de enriquecimento por IA', () => {
       description: '<p>Descrição rica</p>',
       status: 'approved',
     });
+  });
+
+  // PROPOSTA (vermelho): pai "com variações" sem nenhuma variação no Bling é
+  // recusado pelo ERP ("Obrigatório informar as variações do produto"). O HUB
+  // detecta pelo snapshot local, não gasta cota e devolve um motivo acionável.
+  it('pai com variações e zero variações no snapshot: recusa local, sem PATCH', async () => {
+    const productId = await insertProduct({ erpId: '926', sku: 'VAR-0', name: 'Pai sem variações' });
+    await query(
+      `UPDATE master_products SET product_format = 'V', last_bling_snapshot = '{"formato":"V","variacoes":[]}'::jsonb WHERE id = $1`,
+      [productId]
+    );
+    const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);
+    const before = erpCalls.length;
+    const res = await request(app)
+      .post(`/api/admin/ai/suggestions/${suggestionId}/approve`)
+      .set('Cookie', cookies.get('admin')!);
+    expect(res.status).toBe(422);
+    expect(res.body.message).toContain('sem nenhuma variação no Bling');
+    expect(erpCalls.length).toBe(before);
+  });
+
+  it('reenvio manda só a descrição (descricaoComplementar) e marca como resent', async () => {
+    const productId = await insertProduct({ erpId: '927', sku: 'RSD-1', name: 'Reenvio' });
+    const inserted = await query<{ id: string }>(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_description, suggested_name, status, bling_sync_status)
+       VALUES ($1, '<p>Descrição aprovada</p>', 'Nome já aplicado', 'approved', 'needs_resend') RETURNING id::text AS id`,
+      [productId]
+    );
+    const id = inserted.rows[0].id;
+    expect((await request(app).post('/api/admin/ai/resend-descriptions').set('Cookie', cookies.get('admin')!).send({})).status).toBe(400);
+
+    const before = erpCalls.length;
+    const res = await request(app)
+      .post('/api/admin/ai/resend-descriptions')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ ids: [id] });
+    expect(res.status).toBe(202);
+    expect(res.body.queued).toBe(1);
+    expect(erpCalls.length).toBe(before + 1);
+    expect(erpCalls[erpCalls.length - 1]).toEqual({ erpId: '927', data: { description: '<p>Descrição aprovada</p>' } });
+    const row = await query<{ bling_sync_status: string }>(
+      `SELECT bling_sync_status FROM ai_enrichment_suggestions WHERE suggested_description = '<p>Descrição aprovada</p>'`
+    );
+    expect(row.rows[0].bling_sync_status).toBe('resent');
+  });
+
+  it('reenvio de pai com variações vazio falha sem PATCH e continua needs_resend', async () => {
+    const productId = await insertProduct({ erpId: '928', sku: 'RSD-V0', name: 'Pai vazio' });
+    await query(
+      `UPDATE master_products SET product_format = 'V', last_bling_snapshot = '{"formato":"V","variacoes":[]}'::jsonb WHERE id = $1`,
+      [productId]
+    );
+    const inserted = await query<{ id: string }>(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_description, status, bling_sync_status)
+       VALUES ($1, '<p>Pai vazio desc</p>', 'approved', 'needs_resend') RETURNING id::text AS id`,
+      [productId]
+    );
+    const before = erpCalls.length;
+    const res = await request(app)
+      .post('/api/admin/ai/resend-descriptions')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ ids: [inserted.rows[0].id] });
+    expect(res.status).toBe(202);
+    expect(erpCalls.length).toBe(before);
+    const status = await request(app)
+      .get(`/api/admin/ai/approval-status?batchId=${res.body.batchId}`)
+      .set('Cookie', cookies.get('admin')!);
+    expect(status.body).toMatchObject({ running: false, failed: 1 });
+    expect(status.body.errors[0].error).toContain('sem nenhuma variação no Bling');
+    const row = await query<{ bling_sync_status: string }>(
+      `SELECT bling_sync_status FROM ai_enrichment_suggestions WHERE suggested_description = '<p>Pai vazio desc</p>'`
+    );
+    expect(row.rows[0].bling_sync_status).toBe('needs_resend');
+
+    const csv = await request(app)
+      .get('/api/admin/catalog/empty-variation-parents.csv')
+      .set('Cookie', cookies.get('operator')!);
+    expect(csv.status).toBe(200);
+    expect(csv.headers['content-type']).toContain('text/csv');
+    expect(csv.text).toContain('erp_id;sku;nome;formato');
+    expect(csv.text).toContain('928;RSD-V0;Pai vazio;V');
   });
 
   it('aprovar espelha peso em kg e dimensões em cm (sugestão vem em g e mm)', async () => {
