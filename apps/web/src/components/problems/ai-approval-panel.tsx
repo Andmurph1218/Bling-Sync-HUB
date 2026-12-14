@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { Check, Sparkles, X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, ChevronLeft, ChevronRight, Sparkles, X } from 'lucide-react';
 import { apiFetch } from '../../utils/api-client';
 
 export interface AiSuggestion {
@@ -37,6 +37,27 @@ const TABS: Array<{ id: SuggestionTab; label: string }> = [
   { id: 'attributes', label: 'Atributos Faltantes' },
 ];
 
+const PAGE_SIZES = [50, 100, 200];
+
+interface SuggestionsPage {
+  items: AiSuggestion[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  counts: Record<string, number> | null;
+}
+
+interface ApprovalStatus {
+  id: string;
+  running: boolean;
+  total: number;
+  processed: number;
+  succeeded: number;
+  failed: number;
+  errors: Array<{ suggestionId: string; sku: string | null; error: string }>;
+}
+
 function tagsOf(item: AiSuggestion): string[] {
   if (Array.isArray(item.suggested_tags)) return item.suggested_tags;
   if (typeof item.suggested_tags === 'string') {
@@ -50,64 +71,90 @@ function tagsOf(item: AiSuggestion): string[] {
   return [];
 }
 
-function hasTabContent(item: AiSuggestion, tab: SuggestionTab): boolean {
-  switch (tab) {
-    case 'fiscal':
-      return Boolean(item.suggested_ncm || item.suggested_description?.trim());
-    case 'seo':
-      return tagsOf(item).length > 0 || Boolean(item.suggested_meta_description?.trim() || item.suggested_slug?.trim());
-    case 'name':
-      return Boolean(item.suggested_name?.trim());
-    case 'attributes':
-      return Boolean(
-        item.suggested_weight ||
-          item.suggested_dimensions?.trim() ||
-          item.suggested_brand?.trim() ||
-          item.suggested_ean?.trim()
-      );
-  }
-}
-
-interface BatchResult {
-  results: Array<{ id: string; approved?: true; error?: string }>;
-  approved: number;
-}
-
-/** Sugestões pendentes do Gemini. Nada chega ao Bling sem o clique em Aprovar. */
+/**
+ * Sugestões pendentes do Gemini, paginadas por aba. Nada chega ao Bling sem o
+ * clique em Aprovar — a aprovação em massa roda na ai-approval-queue (3 req/s).
+ */
 export function AiApprovalPanel({
   canWrite,
   onChanged,
   onNotice,
 }: {
   canWrite: boolean;
-  onChanged: (pending: AiSuggestion[]) => void;
+  onChanged: (pending: number) => void;
   onNotice: (message: string) => void;
 }) {
-  const [items, setItems] = useState<AiSuggestion[]>([]);
+  const [data, setData] = useState<SuggestionsPage | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<SuggestionTab>('fiscal');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selectAllTab, setSelectAllTab] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [batchBusy, setBatchBusy] = useState(false);
+  const [approval, setApproval] = useState<ApprovalStatus | null>(null);
+  const pollRef = useRef<number | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await apiFetch<{ items: AiSuggestion[] }>('/api/admin/ai/suggestions?status=pending');
-      setItems(data.items);
-      onChanged(data.items);
+      const params = new URLSearchParams({
+        status: 'pending', tab, page: String(page), pageSize: String(pageSize),
+      });
+      const next = await apiFetch<SuggestionsPage>(`/api/admin/ai/suggestions?${params}`);
+      setData(next);
+      onChanged(Object.values(next.counts ?? {}).reduce((sum, n) => sum + n, 0));
     } catch {
       onNotice('Não foi possível ler as sugestões de IA.');
     } finally {
       setLoading(false);
     }
-  }, [onChanged, onNotice]);
+  }, [tab, page, pageSize, onChanged, onNotice]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
+  /** Polling do lote de aprovação até ele sair de 'running'. */
+  useEffect(() => {
+    if (!approval?.running) return;
+    pollRef.current = window.setTimeout(async () => {
+      try {
+        const next = await apiFetch<ApprovalStatus>(`/api/admin/ai/approval-status?batchId=${approval.id}`);
+        setApproval(next);
+        if (!next.running) {
+          onNotice(
+            `Aprovação concluída: ${next.succeeded.toLocaleString('pt-BR')} aprovadas` +
+              (next.failed > 0 ? `, ${next.failed.toLocaleString('pt-BR')} falha(s).` : '.')
+          );
+          setSelected(new Set());
+          setSelectAllTab(false);
+          void load();
+        }
+      } catch {
+        setApproval(null);
+      }
+    }, 3_000);
+    return () => {
+      if (pollRef.current) window.clearTimeout(pollRef.current);
+    };
+  }, [approval, load, onNotice]);
+
+  const switchTab = (next: SuggestionTab) => {
+    setTab(next);
+    setPage(1);
+    setSelectAllTab(false);
+  };
+
+  const items = data?.items ?? [];
+  const total = data?.total ?? 0;
+  const totalPages = data?.totalPages ?? 1;
+  const counts = data?.counts ?? {};
+  const grandTotal = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  const selectedCount = selectAllTab ? total : selected.size;
+
   const toggle = (id: string) => {
+    setSelectAllTab(false);
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -116,12 +163,13 @@ export function AiApprovalPanel({
     });
   };
 
-  const visible = items.filter((item) => hasTabContent(item, tab));
-
-  const toggleAll = () => {
-    const ids = visible.map((item) => item.id);
+  const togglePage = () => {
+    const ids = items.map((item) => item.id);
+    setSelectAllTab(false);
     setSelected((prev) =>
-      ids.every((id) => prev.has(id)) ? new Set([...prev].filter((id) => !ids.includes(id))) : new Set([...prev, ...ids])
+      ids.length > 0 && ids.every((id) => prev.has(id))
+        ? new Set([...prev].filter((id) => !ids.includes(id)))
+        : new Set([...prev, ...ids])
     );
   };
 
@@ -162,30 +210,38 @@ export function AiApprovalPanel({
   };
 
   const approveSelected = async () => {
-    if (selected.size === 0) return;
-    if (!window.confirm(`Aprovar ${selected.size} sugestão(ões)? Cada aprovação grava o NCM e a descrição no Bling.`)) return;
-    setBatchBusy(true);
+    if (selectedCount === 0 || approval?.running) return;
+    const message = selectAllTab
+      ? `Aprovar TODAS as ${selectedCount.toLocaleString('pt-BR')} sugestões pendentes desta aba? Os PATCHes saem no Bling a 3/s em segundo plano.`
+      : `Aprovar ${selectedCount.toLocaleString('pt-BR')} sugestão(ões)? Os PATCHes saem no Bling a 3/s em segundo plano.`;
+    if (!window.confirm(message)) return;
     try {
-      const result = await apiFetch<BatchResult>('/api/admin/ai/suggestions/approve-batch', {
-        method: 'POST',
-        json: { ids: [...selected] },
-      });
-      const failures = result.results.filter((row) => row.error);
-      onNotice(
-        failures.length === 0
-          ? `${result.approved.toLocaleString('pt-BR')} sugestão(ões) aprovadas e gravadas no Bling.`
-          : `${result.approved.toLocaleString('pt-BR')} aprovadas, ${failures.length} com erro: ${failures[0].error}`
+      const result = await apiFetch<{ batchId: string; queued: number; skipped: number }>(
+        '/api/admin/ai/suggestions/approve-batch',
+        {
+          method: 'POST',
+          json: selectAllTab ? { approveAll: true, tab } : { ids: [...selected] },
+        }
       );
-      setSelected(new Set());
-      await load();
+      setApproval({
+        id: result.batchId,
+        running: true,
+        total: result.queued,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        errors: [],
+      });
+      if (result.queued === 0) {
+        onNotice(result.skipped > 0 ? 'As sugestões selecionadas já estavam em processamento ou fechadas.' : 'Nada para aprovar.');
+        setApproval(null);
+      }
     } catch {
-      onNotice('Não foi possível aprovar o lote selecionado.');
-    } finally {
-      setBatchBusy(false);
+      onNotice('Não foi possível enfileirar a aprovação em massa.');
     }
   };
 
-  if (loading) {
+  if (loading && !data) {
     return (
       <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
         Lendo sugestões de IA...
@@ -193,7 +249,7 @@ export function AiApprovalPanel({
     );
   }
 
-  if (items.length === 0) {
+  if (data && grandTotal === 0 && items.length === 0) {
     return (
       <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
         Nenhuma sugestão de IA pendente. Use o botão "Enriquecer com IA" para gerar um lote.
@@ -201,61 +257,109 @@ export function AiApprovalPanel({
     );
   }
 
+  const progressPct = approval && approval.total > 0 ? Math.round((approval.processed / approval.total) * 100) : 0;
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap gap-1 rounded-xl border border-border-color bg-bg-base p-1">
-        {TABS.map((t) => {
-          const count = items.filter((item) => hasTabContent(item, t.id)).length;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-                tab === t.id ? 'bg-bg-surface text-text-primary shadow-sm' : 'text-text-muted hover:text-text-primary'
-              }`}
-            >
-              {t.label}
-              <span className="ml-1.5 tabular-nums text-text-muted">({count})</span>
-            </button>
-          );
-        })}
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => switchTab(t.id)}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+              tab === t.id ? 'bg-bg-surface text-text-primary shadow-sm' : 'text-text-muted hover:text-text-primary'
+            }`}
+          >
+            {t.label}
+            <span className="ml-1.5 tabular-nums text-text-muted">({(counts[t.id] ?? 0).toLocaleString('pt-BR')})</span>
+          </button>
+        ))}
       </div>
 
-      {visible.length === 0 && (
+      {approval && (
+        <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3" role="status">
+          <div className="flex items-center justify-between text-sm">
+            <span className="font-semibold text-text-primary">
+              {approval.running
+                ? `Aprovando ${approval.total.toLocaleString('pt-BR')} itens no Bling… ${approval.processed.toLocaleString('pt-BR')}/${approval.total.toLocaleString('pt-BR')} (3 req/s)`
+                : `Aprovação concluída: ${approval.succeeded.toLocaleString('pt-BR')} aprovadas, ${approval.failed.toLocaleString('pt-BR')} falha(s)`}
+            </span>
+            <span className="text-xs tabular-nums text-text-muted">{progressPct}%</span>
+          </div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-bg-base dark:bg-white/[0.07]">
+            <div className="h-full rounded-full bg-emerald-600 transition-all dark:bg-emerald-400" style={{ width: `${progressPct}%` }} />
+          </div>
+          {!approval.running && approval.errors.length > 0 && (
+            <ul className="mt-2 space-y-0.5 text-xs text-text-muted">
+              {approval.errors.slice(0, 5).map((item) => (
+                <li key={item.suggestionId}>{item.sku ?? item.suggestionId}: {item.error}</li>
+              ))}
+              {approval.errors.length > 5 && <li>…e mais {approval.errors.length - 5} falha(s).</li>}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {items.length === 0 && !loading && (
         <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
           Nenhuma sugestão nesta categoria.
         </p>
       )}
 
-      {canWrite && visible.length > 0 && (
+      {canWrite && items.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={toggleAll}
-            className="rounded-lg border border-border-color px-3 py-1.5 text-xs font-semibold text-text-primary"
+            onClick={togglePage}
+            disabled={Boolean(approval?.running)}
+            className="rounded-lg border border-border-color px-3 py-1.5 text-xs font-semibold text-text-primary disabled:opacity-50"
           >
-            {visible.every((item) => selected.has(item.id)) ? 'Desmarcar todos' : 'Selecionar todos'}
+            {items.every((item) => selected.has(item.id)) ? 'Desmarcar página' : `Selecionar página (${items.length})`}
           </button>
+          {total > items.length && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelected(new Set());
+                setSelectAllTab(true);
+              }}
+              disabled={Boolean(approval?.running)}
+              className={`rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                selectAllTab
+                  ? 'border-amber-500 bg-amber-500/10 text-text-primary'
+                  : 'border-border-color text-text-primary'
+              }`}
+            >
+              {selectAllTab
+                ? `Todos os ${total.toLocaleString('pt-BR')} pendentes selecionados ✕`
+                : `Selecionar todos os ${total.toLocaleString('pt-BR')} pendentes`}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void approveSelected()}
-            disabled={selected.size === 0 || batchBusy}
+            disabled={selectedCount === 0 || Boolean(approval?.running)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
           >
             <Check className="h-3.5 w-3.5" />
-            Aprovar selecionadas ({selected.size})
+            Aprovar selecionadas ({selectedCount.toLocaleString('pt-BR')})
           </button>
+          {selectAllTab && (
+            <span className="text-[11px] text-amber-600 dark:text-amber-400">
+              Seleção cobre todas as páginas desta aba — revise com atenção.
+            </span>
+          )}
         </div>
       )}
 
-      {visible.map((item) => (
+      {items.map((item) => (
         <article key={item.id} className="rounded-xl border border-border-color bg-bg-surface px-4 py-3">
           <div className="flex items-start gap-3">
             {canWrite && (
               <input
                 type="checkbox"
-                checked={selected.has(item.id)}
+                checked={selectAllTab || selected.has(item.id)}
                 onChange={() => toggle(item.id)}
                 aria-label={`Selecionar sugestão de ${item.product_name ?? item.product_sku ?? item.erp_id}`}
                 className="mt-1 h-4 w-4 shrink-0 accent-emerald-700"
@@ -348,7 +452,7 @@ export function AiApprovalPanel({
                 <button
                   type="button"
                   onClick={() => void approveOne(item.id)}
-                  disabled={busyId !== null}
+                  disabled={busyId !== null || Boolean(approval?.running)}
                   className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
                 >
                   <Check className="h-3.5 w-3.5" />
@@ -357,7 +461,7 @@ export function AiApprovalPanel({
                 <button
                   type="button"
                   onClick={() => void rejectOne(item.id)}
-                  disabled={busyId !== null}
+                  disabled={busyId !== null || Boolean(approval?.running)}
                   className="inline-flex items-center gap-1 rounded-lg border border-border-color px-3 py-1.5 text-xs font-semibold text-text-primary disabled:opacity-50"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -369,9 +473,50 @@ export function AiApprovalPanel({
         </article>
       ))}
 
+      {totalPages > 1 && (
+        <nav className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-color bg-bg-surface px-4 py-2" aria-label="Paginação de sugestões">
+          <p className="text-xs text-text-muted">
+            Página {page} de {totalPages.toLocaleString('pt-BR')} · {total.toLocaleString('pt-BR')} pendentes nesta aba
+          </p>
+          <div className="flex items-center gap-2">
+            <select
+              value={pageSize}
+              onChange={(event) => {
+                setPageSize(Number(event.target.value));
+                setPage(1);
+              }}
+              aria-label="Itens por página"
+              className="rounded-lg border border-border-color bg-bg-base px-2 py-1 text-xs text-text-primary"
+            >
+              {PAGE_SIZES.map((size) => (
+                <option key={size} value={size}>{size}/página</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => setPage((current) => Math.max(1, current - 1))}
+              disabled={page <= 1}
+              aria-label="Página anterior"
+              className="inline-flex items-center gap-1 rounded-lg border border-border-color px-2.5 py-1 text-xs font-semibold text-text-primary disabled:opacity-50"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" /> Anterior
+            </button>
+            <button
+              type="button"
+              onClick={() => setPage((current) => Math.min(totalPages, current + 1))}
+              disabled={page >= totalPages}
+              aria-label="Próxima página"
+              className="inline-flex items-center gap-1 rounded-lg border border-border-color px-2.5 py-1 text-xs font-semibold text-text-primary disabled:opacity-50"
+            >
+              Próxima <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </nav>
+      )}
+
       <p className="flex items-center gap-1.5 text-[11px] text-text-muted">
         <Sparkles className="h-3 w-3" aria-hidden="true" />
-        Sugestões geradas por {items[0]?.model || 'IA'}. A aprovação grava no Bling pelo limitador de cota.
+        Sugestões geradas por {items[0]?.model || 'IA'}. A aprovação grava no Bling pelo limitador de cota (3 req/s).
       </p>
     </div>
   );

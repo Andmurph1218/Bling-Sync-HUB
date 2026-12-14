@@ -57,7 +57,8 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
     else if (path === '/api/admin/enrich-catalog') data = { started: true };
     else if (path === '/api/admin/category-mappings') data = categoryAudit;
     else if (path === '/api/admin/ai/suggestions') data = {
-      status: 'pending',
+      status: 'pending', total: 1, page: 1, pageSize: 50, totalPages: 1,
+      counts: { fiscal: 1, seo: 0, name: 0, attributes: 0 },
       items: [{
         id: 's1', product_id: 'p1', erp_id: '99001', product_name: 'Protetor de Surtos', product_sku: 'AI-1',
         suggested_ncm: '85362000', ncm_justification: 'Protetor contra surtos elétricos',
@@ -65,6 +66,8 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
         status: 'pending', created_at: '2026-12-13T10:00:00Z',
       }],
     };
+    else if (path === '/api/admin/ai/suggestions/approve-batch') data = { accepted: true, batchId: 'b1', queued: 1, skipped: 0 };
+    else if (path === '/api/admin/ai/approval-status') data = { id: 'b1', running: false, total: 1, processed: 1, succeeded: 1, failed: 0, errors: [] };
     else if (path === '/api/admin/ai/enrich-batch-catalog') data = { accepted: true, queued: 5000 };
     else if (path === '/api/admin/ai/saneamento') data = {
       duplicates: [{

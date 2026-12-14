@@ -7,7 +7,7 @@ import { AlertTriangle, Archive, Download, RefreshCw, RotateCw, Sparkles } from 
 import { API_BASE_URL, apiFetch } from '../../utils/api-client';
 import { BrandLogo } from '../../components/brand-logo';
 import { useCurrentRole } from '../../components/app-shell';
-import { AiApprovalPanel, AiSuggestion } from '../../components/problems/ai-approval-panel';
+import { AiApprovalPanel } from '../../components/problems/ai-approval-panel';
 import { SaneamentoPanel } from '../../components/problems/saneamento-panel';
 import { ProblemDataGrid } from '../../components/problems/problem-data-grid';
 import { ProblemLogDrawer } from '../../components/problems/problem-log-drawer';
@@ -164,7 +164,7 @@ export default function ProblemasPage() {
   const [deadLetters, setDeadLetters] = useState<DeadLetter[]>([]);
   const [queues, setQueues] = useState<QueueObservability | null>(null);
   const [queueAction, setQueueAction] = useState<string | null>(null);
-  const [, setAiPending] = useState<AiSuggestion[]>([]);
+  const [, setAiPending] = useState<number>(0);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiConfirmOpen, setAiConfirmOpen] = useState(false);
   const [aiQueue, setAiQueue] = useState<{ waiting: number; active: number; failed: number } | null>(null);
@@ -200,7 +200,10 @@ export default function ProblemasPage() {
       setQueues(null);
     }
     try {
-      setAiPending((await apiFetch<{ items: AiSuggestion[] }>('/api/admin/ai/suggestions?status=pending')).items);
+      const ai = await apiFetch<{ counts: Record<string, number> | null }>(
+        '/api/admin/ai/suggestions?status=pending&pageSize=1'
+      );
+      setAiPending(Object.values(ai.counts ?? {}).reduce((sum, n) => sum + n, 0));
     } catch {
       // Contagem da aba IA vive no próprio painel; falha aqui não bloqueia o resto.
     }

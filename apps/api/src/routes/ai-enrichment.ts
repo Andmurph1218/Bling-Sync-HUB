@@ -5,6 +5,9 @@ import { loadConnectors } from '../connectors/load.js';
 import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
 import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch, getAiQueue } from '../queues/ai-enrichment-worker.js';
+import { enqueueApprovalBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
+import { approveSuggestion } from '../services/ai-approval.service.js';
+import type { SuggestionRow } from '../services/ai-approval.service.js';
 
 export const aiEnrichmentRouter = Router();
 const admin = requireRole('admin');
@@ -16,181 +19,6 @@ function isQuotaGuardError(error: unknown): boolean {
   return error instanceof Error && error.message === 'bling_rate_limiter_unavailable';
 }
 
-interface SuggestionRow {
-  id: string;
-  product_id: string;
-  erp_id: string;
-  product_name: string | null;
-  product_sku: string | null;
-  suggested_ncm: string | null;
-  ncm_justification: string | null;
-  suggested_description: string | null;
-  suggested_name: string | null;
-  name_justification: string | null;
-  suggested_tags: string[] | string | null;
-  suggested_meta_description: string | null;
-  suggested_slug: string | null;
-  suggested_weight: number | null;
-  suggested_dimensions: string | null;
-  suggested_brand: string | null;
-  suggested_ean: string | null;
-  attributes_justification: string | null;
-  model: string;
-  status: string;
-  created_at: string;
-}
-
-async function findSuggestion(id: string): Promise<SuggestionRow | null> {
-  const rows = await query<SuggestionRow>(
-    `SELECT s.id::text AS id, s.product_id::text AS product_id, mp.erp_id,
-            mp.name AS product_name, mp.erp_sku AS product_sku,
-            s.suggested_ncm, s.ncm_justification, s.suggested_description,
-            s.suggested_name, s.name_justification,
-            s.suggested_tags, s.suggested_meta_description, s.suggested_slug,
-            s.suggested_weight, s.suggested_dimensions, s.suggested_brand, s.suggested_ean,
-            s.attributes_justification,
-            s.model, s.status, s.created_at
-     FROM ai_enrichment_suggestions s
-     INNER JOIN master_products mp ON mp.id = s.product_id
-     WHERE s.id = $1
-     LIMIT 1`,
-    [id]
-  );
-  return rows.rows[0] ?? null;
-}
-
-/**
- * Aprova UMA sugestão: PATCH real no Bling via limitador de cota, depois
- * espelho local + status. Sem transação em volta do HTTP — se o PATCH falhar,
- * nada foi gravado no Bling e a sugestão continua pendente.
- */
-async function approveSuggestion(id: string, reviewerId: string | null): Promise<{ id: string; approved: true }> {
-  const suggestion = await findSuggestion(id);
-  if (!suggestion) throw Object.assign(new Error('Sugestão não encontrada.'), { statusCode: 404 });
-  if (suggestion.status !== 'pending') {
-    throw Object.assign(new Error(`A sugestão já está com status '${suggestion.status}'.`), { statusCode: 409 });
-  }
-  const tags =
-    typeof suggestion.suggested_tags === 'string'
-      ? (JSON.parse(suggestion.suggested_tags) as string[])
-      : suggestion.suggested_tags;
-  const hasContent =
-    suggestion.suggested_ncm ||
-    suggestion.suggested_description?.trim() ||
-    suggestion.suggested_name?.trim() ||
-    (tags?.length ?? 0) > 0 ||
-    suggestion.suggested_meta_description?.trim() ||
-    suggestion.suggested_slug?.trim() ||
-    suggestion.suggested_weight ||
-    suggestion.suggested_dimensions?.trim() ||
-    suggestion.suggested_brand?.trim() ||
-    suggestion.suggested_ean?.trim();
-  if (!hasContent) {
-    throw Object.assign(new Error('A sugestão não tem conteúdo para gravar.'), { statusCode: 422 });
-  }
-
-  await loadConnectors();
-  const erp = activeErpConnector();
-  if (!erp.updateProductData) {
-    throw Object.assign(new Error('O ERP ativo não aceita escrita de cadastro.'), { statusCode: 501 });
-  }
-  await erp.updateProductData(suggestion.erp_id, {
-    ncm: suggestion.suggested_ncm ?? undefined,
-    description: suggestion.suggested_description ?? undefined,
-    title: suggestion.suggested_name ?? undefined,
-    tags: tags ?? undefined,
-    metaDescription: suggestion.suggested_meta_description ?? undefined,
-    slug: suggestion.suggested_slug ?? undefined,
-    weight: suggestion.suggested_weight ?? undefined,
-    dimensions: suggestion.suggested_dimensions ?? undefined,
-    brand: suggestion.suggested_brand ?? undefined,
-    ean: suggestion.suggested_ean ?? undefined,
-  });
-
-  await withTransaction(async (client) => {
-    await client.query(
-      `UPDATE ai_enrichment_suggestions
-       SET status = 'approved', reviewed_at = now(), reviewed_by = $2
-       WHERE id = $1 AND status = 'pending'`,
-      [id, reviewerId]
-    );
-    if (suggestion.suggested_ncm) {
-      await client.query(
-        `UPDATE master_products
-         SET ncm = $2, ncm_status = 'valid', ncm_validated_at = now(), ncm_validated_by = $3, updated_at = now()
-         WHERE id = $1`,
-        [suggestion.product_id, suggestion.suggested_ncm, reviewerId]
-      );
-    }
-    if (suggestion.suggested_description?.trim()) {
-      await client.query(
-        `UPDATE master_products SET description = $2, updated_at = now() WHERE id = $1`,
-        [suggestion.product_id, suggestion.suggested_description]
-      );
-    }
-    if (suggestion.suggested_name?.trim()) {
-      await client.query(
-        `UPDATE master_products SET name = $2, updated_at = now() WHERE id = $1`,
-        [suggestion.product_id, suggestion.suggested_name.trim()]
-      );
-    }
-    if ((tags?.length ?? 0) > 0) {
-      await client.query(
-        `UPDATE master_products SET keywords = $2, updated_at = now() WHERE id = $1`,
-        [suggestion.product_id, tags]
-      );
-    }
-    if (suggestion.suggested_meta_description?.trim()) {
-      await client.query(
-        `UPDATE master_products SET meta_description = $2, updated_at = now() WHERE id = $1`,
-        [suggestion.product_id, suggestion.suggested_meta_description.trim()]
-      );
-    }
-    if (suggestion.suggested_slug?.trim()) {
-      await client.query(
-        `UPDATE master_products SET seo_slug = $2, updated_at = now() WHERE id = $1`,
-        [suggestion.product_id, suggestion.suggested_slug.trim()]
-      );
-    }
-    if (suggestion.suggested_brand?.trim()) {
-      await client.query(
-        `UPDATE master_products SET brand = $2, updated_at = now() WHERE id = $1`,
-        [suggestion.product_id, suggestion.suggested_brand.trim()]
-      );
-    }
-    // Peso/dimensões/EAN ficam na variante (default ou a primeira ativa).
-    if (suggestion.suggested_weight || suggestion.suggested_dimensions?.trim() || suggestion.suggested_ean?.trim()) {
-      const dims = suggestion.suggested_dimensions?.match(/^(\d{1,4})\s*[x×]\s*(\d{1,4})\s*[x×]\s*(\d{1,4})$/);
-      const sets: string[] = [];
-      const params: unknown[] = [];
-      if (suggestion.suggested_weight && suggestion.suggested_weight > 0) {
-        params.push(suggestion.suggested_weight);
-        sets.push(`net_weight = $${params.length}`);
-      }
-      if (dims) {
-        params.push(Number(dims[1]), Number(dims[2]), Number(dims[3]));
-        const base = params.length - 2;
-        sets.push(`width = $${base}`, `height = $${base + 1}`, `depth = $${base + 2}`);
-      }
-      if (suggestion.suggested_ean?.trim()) {
-        params.push(suggestion.suggested_ean.trim(), 'valid');
-        sets.push(`ean = $${params.length - 1}`, `ean_status = $${params.length}`);
-      }
-      params.push(suggestion.product_id);
-      await client.query(
-        `UPDATE product_variants SET ${sets.join(', ')}, updated_at = now()
-         WHERE id = (
-           SELECT id FROM product_variants
-           WHERE master_product_id = $${params.length} AND variant_status <> 'discontinued'
-           ORDER BY is_default DESC, erp_sku ASC LIMIT 1
-         )`,
-        params
-      );
-    }
-  });
-  return { id, approved: true };
-}
-
 aiEnrichmentRouter.post('/api/admin/ai/enrich-test-batch', admin, async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const result = await enqueueAiTestBatch();
@@ -200,52 +28,141 @@ aiEnrichmentRouter.post('/api/admin/ai/enrich-test-batch', admin, async (_req: R
   }
 });
 
+/** Predicados das abas do painel — espelham hasTabContent() do frontend. */
+const TAB_FILTERS: Record<string, string> = {
+  fiscal: `(s.suggested_ncm IS NOT NULL OR COALESCE(trim(s.suggested_description), '') <> '')`,
+  seo: `(s.suggested_tags IS NOT NULL
+         OR COALESCE(trim(s.suggested_meta_description), '') <> ''
+         OR COALESCE(trim(s.suggested_slug), '') <> '')`,
+  name: `COALESCE(trim(s.suggested_name), '') <> ''`,
+  attributes: `(s.suggested_weight IS NOT NULL
+                OR COALESCE(trim(s.suggested_dimensions), '') <> ''
+                OR COALESCE(trim(s.suggested_brand), '') <> ''
+                OR COALESCE(trim(s.suggested_ean), '') <> '')`,
+};
+const SUGGESTION_TABS = Object.keys(TAB_FILTERS);
+
+function suggestionTabFilter(tab: string | undefined): string | null {
+  return tab && TAB_FILTERS[tab] ? TAB_FILTERS[tab] : null;
+}
+
+/** Contagens REAIS por aba (sem LIMIT) — os números exibidos nas abas do painel. */
+async function pendingSuggestionCounts(): Promise<Record<string, number>> {
+  const rows = await query<Record<string, number>>(
+    `SELECT ${SUGGESTION_TABS.map(
+      (tab) => `count(*) FILTER (WHERE ${TAB_FILTERS[tab]})::int AS ${tab}`
+    ).join(',\n       ')}
+     FROM ai_enrichment_suggestions s
+     WHERE s.status = 'pending'`
+  );
+  return rows.rows[0] ?? { fiscal: 0, seo: 0, name: 0, attributes: 0 };
+}
+
+/** Todos os ids pendentes de uma aba — usado pelo approveAll (sem expor ao HTTP). */
+async function pendingSuggestionIds(tab: string | null): Promise<string[]> {
+  const filter = suggestionTabFilter(tab ?? undefined);
+  const rows = await query<{ id: string }>(
+    `SELECT s.id::text AS id
+     FROM ai_enrichment_suggestions s
+     WHERE s.status = 'pending' ${filter ? `AND ${filter}` : ''}
+     ORDER BY s.created_at`,
+    []
+  );
+  return rows.rows.map((row) => row.id);
+}
+
 aiEnrichmentRouter.get('/api/admin/ai/suggestions', reader, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const status = ['pending', 'approved', 'rejected'].includes(String(req.query.status))
       ? String(req.query.status)
       : 'pending';
-    const rows = await query<SuggestionRow>(
-      `SELECT s.id::text AS id, s.product_id::text AS product_id, mp.erp_id,
-              mp.name AS product_name, mp.erp_sku AS product_sku,
-              s.suggested_ncm, s.ncm_justification, s.suggested_description,
-              s.suggested_name, s.name_justification,
-              s.suggested_tags, s.suggested_meta_description, s.suggested_slug,
-              s.suggested_weight, s.suggested_dimensions, s.suggested_brand, s.suggested_ean,
-              s.attributes_justification,
-              s.model, s.status, s.created_at
-       FROM ai_enrichment_suggestions s
-       INNER JOIN master_products mp ON mp.id = s.product_id
-       WHERE s.status = $1
-       ORDER BY s.created_at ASC
-       LIMIT 200`,
-      [status]
-    );
-    res.status(200).json({ items: rows.rows, status });
+    const tab = suggestionTabFilter(req.query.tab ? String(req.query.tab) : undefined);
+    const page = Math.max(1, Math.floor(Number(req.query.page)) || 1);
+    const pageSize = Math.min(200, Math.max(1, Math.floor(Number(req.query.pageSize)) || 50));
+    const where = `WHERE s.status = $1 ${tab ? `AND ${tab}` : ''}`;
+
+    const [rows, total, counts] = await Promise.all([
+      query<SuggestionRow>(
+        `SELECT s.id::text AS id, s.product_id::text AS product_id, mp.erp_id,
+                mp.name AS product_name, mp.erp_sku AS product_sku,
+                s.suggested_ncm, s.ncm_justification, s.suggested_description,
+                s.suggested_name, s.name_justification,
+                s.suggested_tags, s.suggested_meta_description, s.suggested_slug,
+                s.suggested_weight, s.suggested_dimensions, s.suggested_brand, s.suggested_ean,
+                s.attributes_justification,
+                s.model, s.status, s.created_at
+         FROM ai_enrichment_suggestions s
+         INNER JOIN master_products mp ON mp.id = s.product_id
+         ${where}
+         ORDER BY s.created_at ASC
+         LIMIT $2 OFFSET $3`,
+        [status, pageSize, (page - 1) * pageSize]
+      ),
+      query<{ total: number }>(
+        `SELECT count(*)::int AS total FROM ai_enrichment_suggestions s ${where}`,
+        [status]
+      ),
+      status === 'pending' ? pendingSuggestionCounts() : Promise.resolve(null),
+    ]);
+    const totalCount = total.rows[0]?.total ?? 0;
+    res.status(200).json({
+      items: rows.rows,
+      status,
+      total: totalCount,
+      page,
+      pageSize,
+      totalPages: Math.max(1, Math.ceil(totalCount / pageSize)),
+      counts,
+    });
   } catch (error) {
     next(error);
   }
 });
 
+/**
+ * Aprovação em massa assíncrona: valida, cria ai_approval_batches e enfileira
+ * na ai-approval-queue (3 PATCHes/s no Bling). Responde 202 na hora — o
+ * progresso vem de GET /api/admin/ai/approval-status.
+ * Body: { ids?: string[] } OU { approveAll: true, tab: 'fiscal|seo|name|attributes' }.
+ */
 aiEnrichmentRouter.post('/api/admin/ai/suggestions/approve-batch', admin, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const ids = Array.isArray(req.body?.ids)
-      ? req.body.ids.map((id: unknown) => String(id)).filter((id: string) => id.length > 0).slice(0, 100)
-      : [];
-    if (ids.length === 0) {
+    const body = z.object({
+      ids: z.array(z.string().uuid()).max(20_000).optional(),
+      approveAll: z.boolean().optional(),
+      tab: z.enum(['fiscal', 'seo', 'name', 'attributes']).optional(),
+    }).safeParse(req.body ?? {});
+    if (!body.success) {
+      res.status(400).json({ error: 'invalid_payload', message: 'Envie ids (uuid) ou approveAll com uma aba válida.' });
+      return;
+    }
+    const { ids, approveAll, tab } = body.data;
+    let suggestionIds: string[];
+    if (approveAll) {
+      suggestionIds = await pendingSuggestionIds(tab ?? null);
+    } else if (ids?.length) {
+      suggestionIds = ids;
+    } else {
       res.status(400).json({ error: 'ids_required', message: 'Envie ao menos uma sugestão para aprovar.' });
       return;
     }
-    const reviewerId = req.user?.id ?? null;
-    const results: Array<{ id: string; approved?: true; error?: string }> = [];
-    for (const id of ids) {
-      try {
-        results.push(await approveSuggestion(id, reviewerId));
-      } catch (error) {
-        results.push({ id, error: error instanceof Error ? error.message : String(error) });
-      }
+    const result = await enqueueApprovalBatch(suggestionIds, tab ?? null, req.user?.id ?? null);
+    res.status(202).json({ accepted: true, batchId: result.batchId, queued: result.queued, skipped: result.skipped });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** Progresso do lote de aprovação (polling da UI). Sem batchId devolve o mais recente. */
+aiEnrichmentRouter.get('/api/admin/ai/approval-status', reader, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const batchId = req.query.batchId ? String(req.query.batchId) : undefined;
+    const status = await getApprovalBatchStatus(batchId);
+    if (!status) {
+      res.status(404).json({ error: 'not_found', message: 'Nenhum lote de aprovação encontrado.' });
+      return;
     }
-    res.status(200).json({ results, approved: results.filter((r) => r.approved).length });
+    res.status(200).json(status);
   } catch (error) {
     next(error);
   }

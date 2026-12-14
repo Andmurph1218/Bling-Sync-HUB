@@ -404,7 +404,7 @@ describe('fila e rotas de enriquecimento por IA', () => {
     expect(status.rows[0].status).toBe('rejected');
   });
 
-  it('aprovação em lote devolve resultado por item', async () => {
+  it('aprovação em lote aceita ids, processa em background e reporta o progresso', async () => {
     const ids: string[] = [];
     for (const [suffix, erpId] of [['A', '930'], ['B', '931']] as const) {
       const productId = await insertProduct({ erpId, sku: `BAT-${suffix}` });
@@ -415,8 +415,64 @@ describe('fila e rotas de enriquecimento por IA', () => {
       .post('/api/admin/ai/suggestions/approve-batch')
       .set('Cookie', cookies.get('admin')!)
       .send({ ids });
-    expect(res.status).toBe(200);
-    expect(res.body.approved).toBe(2);
-    expect(res.body.results).toHaveLength(2);
+    expect(res.status).toBe(202);
+    expect(res.body.queued).toBe(2);
+
+    const status = await request(app)
+      .get(`/api/admin/ai/approval-status?batchId=${res.body.batchId}`)
+      .set('Cookie', cookies.get('admin')!);
+    expect(status.status).toBe(200);
+    // VITEST processa os itens na hora — o lote já sai fechado.
+    expect(status.body).toMatchObject({ running: false, total: 2, processed: 2, succeeded: 2, failed: 0 });
+  });
+
+  it('approveAll por aba enfileira só os pendentes daquela categoria', async () => {
+    const withNcm = await insertProduct({ erpId: '932', sku: 'ALL-1' });
+    const seoOnly = await insertProduct({ erpId: '933', sku: 'ALL-2', name: 'Produto SEO', ncm: '12345678', description: '<p>x</p>' });
+    await query(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_ncm, status) VALUES ($1, '87654321', 'pending')`,
+      [withNcm]
+    );
+    await query(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_slug, status) VALUES ($1, 'produto-seo-x', 'pending')`,
+      [seoOnly]
+    );
+    const res = await request(app)
+      .post('/api/admin/ai/suggestions/approve-batch')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ approveAll: true, tab: 'fiscal' });
+    expect(res.status).toBe(202);
+    expect(res.body.queued).toBeGreaterThanOrEqual(1);
+
+    const depois = await query<{ status: string }>(
+      `SELECT status FROM ai_enrichment_suggestions WHERE suggested_ncm = '87654321'`,
+      []
+    );
+    const restante = await query<{ status: string }>(
+      `SELECT status FROM ai_enrichment_suggestions WHERE suggested_slug = 'produto-seo-x'`,
+      []
+    );
+    // Fiscal aprovada; a da aba SEO continua pendente — approveAll respeitou o filtro.
+    expect(depois.rows[0].status).toBe('approved');
+    expect(restante.rows[0].status).toBe('pending');
+  });
+
+  it('aprovação em lote deduplica: segunda execução com o mesmo id não repete PATCH', async () => {
+    const productId = await insertProduct({ erpId: '934', sku: 'DED-1' });
+    const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);
+    const first = await request(app)
+      .post('/api/admin/ai/suggestions/approve-batch')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ ids: [suggestionId!] });
+    expect(first.body.queued).toBe(1);
+    const before = erpCalls.length;
+    const second = await request(app)
+      .post('/api/admin/ai/suggestions/approve-batch')
+      .set('Cookie', cookies.get('admin')!)
+      .send({ ids: [suggestionId!] });
+    expect(second.status).toBe(202);
+    expect(second.body.queued).toBe(0);
+    expect(second.body.skipped).toBe(1);
+    expect(erpCalls.length).toBe(before);
   });
 });
