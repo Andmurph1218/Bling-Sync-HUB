@@ -445,7 +445,7 @@ export default function HomePage() {
                 <div className="flex-1">
                   <ProgressBar value={aiBacklog.progressPct} label="Progresso do enriquecimento por IA" tone="neutral" />
                 </div>
-                <span className="text-xs tabular-nums text-text-muted">{aiBacklog.progressPct}%</span>
+                <span className="text-xs tabular-nums text-text-muted">{aiBacklog.progressPct.toLocaleString('pt-BR')}%</span>
               </div>
             </DashCard>
           )}
