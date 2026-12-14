@@ -53,6 +53,7 @@ User=blinghub
 Group=blinghub
 WorkingDirectory=/opt/bling-sync-hub
 EnvironmentFile=/opt/bling-sync-hub/.env
+Environment=HUB_ENV_FILE=/opt/bling-sync-hub/.env
 ExecStart=/usr/bin/node apps/api/dist/server.js
 Restart=on-failure
 RestartSec=3

@@ -57,6 +57,7 @@ User=blinghub
 Group=blinghub
 WorkingDirectory=/opt/bling-sync-hub/apps/web
 Environment=NODE_ENV=production
+Environment=HUB_ENV_FILE=/opt/bling-sync-hub/.env
 ExecStart=/usr/bin/node ${NEXT_BIN} start -H 127.0.0.1 -p 3000
 Restart=on-failure
 RestartSec=3
