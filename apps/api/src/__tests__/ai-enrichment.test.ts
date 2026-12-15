@@ -284,6 +284,12 @@ describe('fila e rotas de enriquecimento por IA', () => {
       `INSERT INTO ai_enrichment_suggestions (product_id, suggested_ncm, status, reviewed_at) VALUES ($1, '12345678', 'rejected', $2)`,
       [recent, new Date(Date.now() - 5 * 86_400_000).toISOString()]
     );
+    // Falta NCM, mas a sugestão foi APROVADA ontem: o TTL também segura (caso do canary).
+    const approvedRecently = await insertProduct({ erpId: '906', sku: 'TTL-2', name: 'Aprovado ontem' });
+    await query(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_slug, status, reviewed_at) VALUES ($1, 'aprovado-ontem', 'approved', $2)`,
+      [approvedRecently, new Date(Date.now() - 1 * 86_400_000).toISOString()]
+    );
     const missing = await insertProduct({ erpId: '901', sku: 'MIS-1', name: 'Sem dados' });
     await insertProduct({ erpId: '902', sku: 'ARQ-1', archived: true });
     await insertProduct({ erpId: '903', sku: 'INA-1', status: 'inactive' });
@@ -297,6 +303,7 @@ describe('fila e rotas de enriquecimento por IA', () => {
     expect(ids).toContain(missing);
     expect(ids).not.toContain(withPending);
     expect(ids).not.toContain(recent);
+    expect(ids).not.toContain(approvedRecently);
     expect(ids).toHaveLength(1);
     // AI_BATCH_SIZE=0: nenhum candidato.
     expect(await selectAiEnrichmentCandidates(0)).toEqual([]);
