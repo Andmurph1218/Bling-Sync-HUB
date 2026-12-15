@@ -50,6 +50,7 @@ import * as m048 from './migrations/1729080000048_seo-push-batches.js';
 import * as m049 from './migrations/1729080000049_seo-overwrite-log.js';
 import * as m050 from './migrations/1729080000050_ai-short-description.js';
 import * as m051 from './migrations/1729080000051_ai-seo-title.js';
+import * as m052 from './migrations/1729080000052_broken-format-cleanup.js';
 
 export interface MigrationStep {
   id: number;
@@ -110,6 +111,7 @@ export const ALL_MIGRATIONS: MigrationStep[] = [
   { id: 49, name: '1729080000049_seo-overwrite-log', upSql: m049.UP_SQL, downSql: m049.DOWN_SQL },
   { id: 50, name: '1729080000050_ai-short-description', upSql: m050.UP_SQL, downSql: m050.DOWN_SQL },
   { id: 51, name: '1729080000051_ai-seo-title', upSql: m051.UP_SQL, downSql: m051.DOWN_SQL },
+  { id: 52, name: '1729080000052_broken-format-cleanup', upSql: m052.UP_SQL, downSql: m052.DOWN_SQL },
 ];
 
 /**

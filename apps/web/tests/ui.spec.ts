@@ -61,11 +61,25 @@ const categoryAudit = {
   ],
 };
 
+const brokenCounts = { V_sem_variacoes: 2, E_sem_componentes: 1, variacoes_com_erro: 0, total: 3 };
+const brokenItems = [
+  { productId: 'bp1', erpId: '16273545801', sku: 'MLB894929328', name: 'Tomada com variações vazias', formato: 'V', reason: 'V_sem_variacoes',
+    reasonLabel: 'Com variações, sem nenhuma variação', blingStatus: 'active', blingError: null, pendingSuggestions: 2,
+    blingUrl: 'https://www.bling.com.br/produtos.php#edit/16273545801' },
+  { productId: 'bp2', erpId: '16273545802', sku: 'KIT-E1', name: 'Kit sem componentes', formato: 'E', reason: 'E_sem_componentes',
+    reasonLabel: 'Com composição, sem componentes', blingStatus: 'error', blingError: 'Bling recusou a situação', pendingSuggestions: 1,
+    blingUrl: 'https://www.bling.com.br/produtos.php#edit/16273545802' },
+  { productId: 'bp3', erpId: '16273545803', sku: 'MLB-OLD', name: 'Já inativado', formato: 'V', reason: null,
+    reasonLabel: null, blingStatus: 'inactivated', blingError: null, pendingSuggestions: 0,
+    blingUrl: 'https://www.bling.com.br/produtos.php#edit/16273545803' },
+];
+
 async function fixtures(page: Page, theme: 'light' | 'dark') {
   await page.context().addCookies([{ name: 'bling_hub_sid', value: 'ui-test-only', url: base }]);
   await page.addInitScript((value) => localStorage.setItem('theme', value), theme);
   await page.route('**/*', async (route) => {
-    const path = new URL(route.request().url()).pathname;
+    const url = new URL(route.request().url());
+    const path = url.pathname;
     let data: unknown;
     if (path === '/auth/me') data = { user: { id: 'ui-test', name: 'Operador de teste', email: 'ui@example.test', roles: ['admin'], permissions: [] } };
     else if (path === '/api/dashboard/operational-state') data = operational;
@@ -127,6 +141,17 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
     };
     else if (path === '/api/dead-letters/dismiss-queue') data = { dismissed: 3, failedJobsRemoved: 44 };
     else if (path === '/api/dead-letters/replay-queue') data = { replayed: 3, results: [] };
+    else if (path === '/api/admin/catalog/broken-format-products' && url.searchParams.get('idsOnly') === 'true') data = {
+      ids: ['bp1', 'bp2', 'bp3'], counts: brokenCounts,
+    };
+    else if (path === '/api/admin/catalog/broken-format-products') data = {
+      items: brokenItems, total: 3, page: 1, pageSize: 50, totalPages: 1, counts: brokenCounts,
+    };
+    else if (path === '/api/admin/catalog/broken-format/delete-batch') data = { batchId: 'cb1', queued: 2, skipped: 0 };
+    else if (path === '/api/admin/catalog/broken-format/inactivate-batch') data = { batchId: 'cb2', queued: 1, skipped: 0 };
+    else if (path === '/api/admin/catalog/broken-format/status') data = {
+      id: 'cb1', action: 'delete', running: false, total: 2, processed: 2, deleted: 1, inactivated: 1, skipped: 0, failed: 0, errors: [],
+    };
     else if (path === '/api/admin/ai/suggestions/s1/approve') data = { id: 's1', approved: true };
     else if (path === '/api/admin/ai/suggestions/s1/reject') data = { id: 's1', rejected: true };
     else if (path === '/api/admin/sync-category-mappings') data = { provider: 'bling', mappings: 2 };
@@ -558,6 +583,55 @@ test('problemas: lote de IA envia 5.000 produtos e painel aprova e rejeita suges
   await page.getByRole('button', { name: 'Aprovar', exact: true }).click();
   await approve;
   await expect(page.getByRole('status').filter({ hasText: 'gravada no Bling' })).toBeVisible();
+});
+
+test('problemas: Cadastro Quebrado no Bling — abrir, status por linha, seleção, confirmação e progresso', async ({ page }) => {
+  await fixtures(page, 'light');
+  await page.goto(`${base}/problemas?filtro=quebrados`);
+
+  await expect(page.getByText('Tomada com variações vazias')).toBeVisible();
+  const open = page.getByRole('link', { name: 'Abrir no Bling' }).first();
+  await expect(open).toHaveAttribute('href', 'https://www.bling.com.br/produtos.php#edit/16273545801');
+  await expect(open).toHaveAttribute('target', '_blank');
+  await expect(page.getByText('Ativo', { exact: true })).toBeVisible();
+  await expect(page.getByText('Inativado', { exact: true })).toBeVisible();
+  const errorBadge = page.locator('span[title="Bling recusou a situação"]');
+  await expect(errorBadge).toContainText('Erro');
+  await expect(errorBadge).toContainText(': Bling recusou a situação');
+  // Já inativado não é selecionável.
+  await expect(page.getByRole('checkbox', { name: 'Selecionar MLB-OLD' })).toHaveCount(0);
+
+  await page.getByRole('checkbox', { name: 'Selecionar todos da página' }).check();
+  const bar = page.getByRole('region', { name: 'Ações em massa' });
+  await expect(bar).toContainText('2 selecionados');
+  await bar.getByRole('button', { name: 'Excluir no Bling (2)' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('2 produtos serão excluídos no Bling. Tempo estimado: ~1 min (3 req/s).');
+  await expect(dialog).toContainText('Produtos com pedidos/NF vinculados não podem ser excluídos — serão inativados automaticamente (fallback).');
+  const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(axe.violations).toEqual([]);
+
+  const send = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/catalog/broken-format/delete-batch'
+    && req.method() === 'POST' && JSON.stringify(req.postDataJSON()?.ids) === JSON.stringify(['bp1', 'bp2']));
+  await dialog.getByRole('button', { name: 'Excluir no Bling' }).click();
+  await send;
+  await expect(page.getByRole('status').filter({ hasText: 'Processando 0/2' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Concluído: 1 excluído(s), 1 inativado(s)' }).first()).toBeVisible({ timeout: 8_000 });
+});
+
+test('problemas: menu da linha inativa um produto e "selecionar todos" pega todas as páginas', async ({ page }) => {
+  await fixtures(page, 'light');
+  await page.goto(`${base}/problemas?filtro=quebrados`);
+  await page.getByRole('button', { name: 'Mais ações para MLB894929328' }).click();
+  await page.getByRole('menuitem', { name: 'Inativar no Bling' }).click();
+  await expect(page.getByRole('dialog')).toContainText('1 produto será inativado no Bling.');
+  const send = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/catalog/broken-format/inactivate-batch'
+    && JSON.stringify(req.postDataJSON()?.ids) === JSON.stringify(['bp1']));
+  await page.getByRole('dialog').getByRole('button', { name: 'Inativar no Bling' }).click();
+  await send;
+
+  await page.getByRole('button', { name: 'Selecionar todos os 3' }).click();
+  await expect(page.getByRole('region', { name: 'Ações em massa' })).toContainText('3 selecionados');
 });
 
 test('problemas: aba Saneamento lista duplicidades e frágeis, arquiva sem tocar o ERP', async ({ page }) => {

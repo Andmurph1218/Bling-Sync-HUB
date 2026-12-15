@@ -5,6 +5,7 @@ import { ACTIVE_CATALOG_CHANNELS } from '../config/channels.js';
 import { query } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
 import { enqueueReadyProducts } from '../queues/publish-queue.js';
+import { brokenFormatProductIds } from './broken-format.service.js';
 
 /**
  * CTE mínima de `catalog_display` (variante de exibição por produto) — o
@@ -92,11 +93,13 @@ export async function getGoLiveStatus(): Promise<GoLiveStatus> {
     query<{ missing: number; pending: number }>(
       `SELECT sum(CASE WHEN (mp.ncm IS NULL OR trim(mp.ncm) = '' OR mp.description IS NULL OR trim(mp.description) = '')
                        AND s.product_id IS NULL THEN 1 ELSE 0 END)::int AS missing,
-              (SELECT count(*) FROM ai_enrichment_suggestions WHERE status = 'pending')::int AS pending
+              (SELECT count(*) FROM ai_enrichment_suggestions sp
+               WHERE sp.status = 'pending' AND NOT (sp.product_id::text = ANY($1::text[])))::int AS pending
        FROM master_products mp
        LEFT JOIN ai_enrichment_suggestions s
          ON s.product_id = mp.id AND s.status = 'pending'
-       WHERE mp.catalog_status = 'active' AND mp.archived_at IS NULL`
+       WHERE mp.catalog_status = 'active' AND mp.archived_at IS NULL`,
+      [await brokenFormatProductIds()]
     ),
     query<{ duplicates: number; fragile: number }>(
       `SELECT (SELECT count(*) FROM duplicate_alerts a

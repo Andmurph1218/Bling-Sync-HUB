@@ -9,11 +9,12 @@ import { BrandLogo } from '../../components/brand-logo';
 import { useCurrentRole } from '../../components/app-shell';
 import { AiApprovalPanel } from '../../components/problems/ai-approval-panel';
 import { SaneamentoPanel } from '../../components/problems/saneamento-panel';
+import { BrokenFormatPanel } from '../../components/problems/broken-format-panel';
 import { ProblemDataGrid } from '../../components/problems/problem-data-grid';
 import { ProblemLogDrawer } from '../../components/problems/problem-log-drawer';
 import { ERP_SYNC_GROUP, ProblemGroup, ProblemSelection, ProblemType } from '../../components/problems/types';
 
-type Filter = ProblemType | 'todos' | 'duplicidades' | 'divergencias' | 'aprovacao-ia' | 'saneamento';
+type Filter = ProblemType | 'todos' | 'duplicidades' | 'divergencias' | 'aprovacao-ia' | 'saneamento' | 'quebrados';
 
 interface DivergenceItem {
   id: string;
@@ -121,6 +122,7 @@ const FILTERS: Array<{ type: Filter; label: string }> = [
   { type: 'divergencias', label: 'Divergências de Canal' },
   { type: 'aprovacao-ia', label: 'Aprovação IA' },
   { type: 'saneamento', label: 'Saneamento do Catálogo' },
+  { type: 'quebrados', label: 'Cadastro Quebrado no Bling' },
 ];
 
 const SYSTEMIC_THRESHOLD = 100;
@@ -570,7 +572,7 @@ export default function ProblemasPage() {
           ))}
         </section>
       )}
-      {error && <p className="mt-4 text-sm text-rose-600 dark:text-rose-200" role="alert">{error}</p>}
+      {error && <p className="mt-4 text-sm text-rose-700 dark:text-rose-200" role="alert">{error}</p>}
       {notice && <p className="mt-4 text-sm text-text-muted" role="status">{notice}</p>}
 
       <div className="mt-6">
@@ -664,13 +666,17 @@ export default function ProblemasPage() {
             <SaneamentoPanel isAdmin={canSyncErp} onNotice={setNotice} />
           )}
 
-          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && filter !== 'saneamento' && !loading && visible.length === 0 && !error && (
+          {filter === 'quebrados' && (
+            <BrokenFormatPanel isAdmin={canSyncErp} onNotice={setNotice} />
+          )}
+
+          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && filter !== 'saneamento' && filter !== 'quebrados' && !loading && visible.length === 0 && !error && (
             <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
               Nenhuma exceção neste filtro.
             </p>
           )}
 
-          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && filter !== 'saneamento' && visible.length > 0 && (
+          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && filter !== 'saneamento' && filter !== 'quebrados' && visible.length > 0 && (
             <ProblemDataGrid
               groups={visible}
               selection={{ groupKeys: selectedGroups, itemIds: selectedItems }}

@@ -16,6 +16,7 @@ import { env } from '../config/env.js';
 import { enqueueApprovalBatch, enqueueResendBatch, enqueueShortResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
 import { approveSuggestion, brokenFormatReason, EMPTY_COMPOSITION_MESSAGE } from '../services/ai-approval.service.js';
 import { runDuplicateScan } from '../services/duplicate-detector.service.js';
+import { brokenFormatProductIds } from '../services/broken-format.service.js';
 import { GeminiUsageUnavailableError, nextPacificMidnight, usageAlerts } from '../services/gemini-usage.service.js';
 import { BatchInProgressError } from '../services/gemini-batch.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
@@ -61,14 +62,22 @@ function suggestionTabFilter(tab: string | undefined): string | null {
   return tab && TAB_FILTERS[tab] ? TAB_FILTERS[tab] : null;
 }
 
+/**
+ * Sugestões de produto com cadastro quebrado no Bling ficam fora da Aprovação
+ * IA (lista, contadores e "aprovar todos"): seguem 'pending', mas vivem na aba
+ * "Cadastro Quebrado no Bling". Quando o sync corrige o cadastro, voltam.
+ */
+const NOT_BROKEN = (param: number) => `NOT (s.product_id::text = ANY($${param}::text[]))`;
+
 /** Contagens REAIS por aba (sem LIMIT) — os números exibidos nas abas do painel. */
-async function pendingSuggestionCounts(): Promise<Record<string, number>> {
+async function pendingSuggestionCounts(brokenIds: string[]): Promise<Record<string, number>> {
   const rows = await query<Record<string, number>>(
     `SELECT ${SUGGESTION_TABS.map(
       (tab) => `count(*) FILTER (WHERE ${TAB_FILTERS[tab]})::int AS ${tab}`
     ).join(',\n       ')}
      FROM ai_enrichment_suggestions s
-     WHERE s.status = 'pending'`
+     WHERE s.status = 'pending' AND ${NOT_BROKEN(1)}`,
+    [brokenIds]
   );
   return rows.rows[0] ?? { fiscal: 0, seo: 0, name: 0, attributes: 0 };
 }
@@ -79,9 +88,9 @@ async function pendingSuggestionIds(tab: string | null): Promise<string[]> {
   const rows = await query<{ id: string }>(
     `SELECT s.id::text AS id
      FROM ai_enrichment_suggestions s
-     WHERE s.status = 'pending' ${filter ? `AND ${filter}` : ''}
+     WHERE s.status = 'pending' AND ${NOT_BROKEN(1)} ${filter ? `AND ${filter}` : ''}
      ORDER BY s.created_at`,
-    []
+    [await brokenFormatProductIds()]
   );
   return rows.rows.map((row) => row.id);
 }
@@ -94,7 +103,8 @@ aiEnrichmentRouter.get('/api/admin/ai/suggestions', reader, async (req: Request,
     const tab = suggestionTabFilter(req.query.tab ? String(req.query.tab) : undefined);
     const page = Math.max(1, Math.floor(Number(req.query.page)) || 1);
     const pageSize = Math.min(200, Math.max(1, Math.floor(Number(req.query.pageSize)) || 50));
-    const where = `WHERE s.status = $1 ${tab ? `AND ${tab}` : ''}`;
+    const brokenIds = status === 'pending' ? await brokenFormatProductIds() : [];
+    const where = `WHERE s.status = $1 AND ${NOT_BROKEN(2)} ${tab ? `AND ${tab}` : ''}`;
 
     const [rows, total, counts] = await Promise.all([
       query<SuggestionRow>(
@@ -111,14 +121,14 @@ aiEnrichmentRouter.get('/api/admin/ai/suggestions', reader, async (req: Request,
          INNER JOIN master_products mp ON mp.id = s.product_id
          ${where}
          ORDER BY s.created_at ASC
-         LIMIT $2 OFFSET $3`,
-        [status, pageSize, (page - 1) * pageSize]
+         LIMIT $3 OFFSET $4`,
+        [status, brokenIds, pageSize, (page - 1) * pageSize]
       ),
       query<{ total: number }>(
         `SELECT count(*)::int AS total FROM ai_enrichment_suggestions s ${where}`,
-        [status]
+        [status, brokenIds]
       ),
-      status === 'pending' ? pendingSuggestionCounts() : Promise.resolve(null),
+      status === 'pending' ? pendingSuggestionCounts(brokenIds) : Promise.resolve(null),
     ]);
     const totalCount = total.rows[0]?.total ?? 0;
     res.status(200).json({
@@ -129,6 +139,7 @@ aiEnrichmentRouter.get('/api/admin/ai/suggestions', reader, async (req: Request,
       pageSize,
       totalPages: Math.max(1, Math.ceil(totalCount / pageSize)),
       counts,
+      brokenFormat: status === 'pending' ? brokenIds.length : null,
     });
   } catch (error) {
     next(error);
@@ -474,8 +485,11 @@ aiEnrichmentRouter.get('/api/ai/backlog', reader, async (_req: Request, res: Res
        FROM master_products mp
        WHERE mp.catalog_status = 'active' AND mp.archived_at IS NULL`
     );
+    // Pendências de cadastro quebrado não são aprováveis: ficam na aba própria.
     const pending = await query<{ count: number }>(
-      `SELECT count(*)::int AS count FROM ai_enrichment_suggestions WHERE status = 'pending'`
+      `SELECT count(*)::int AS count FROM ai_enrichment_suggestions s
+       WHERE s.status = 'pending' AND NOT (s.product_id::text = ANY($1::text[]))`,
+      [await brokenFormatProductIds()]
     );
     const row = rows.rows[0] ?? { total: 0, missing_ncm: 0, missing_description: 0, backlog: 0 };
     const pendingCount = pending.rows[0]?.count ?? 0;

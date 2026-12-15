@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Download, Sparkles, X } from 'lucide-react';
+import Link from 'next/link';
 import { API_BASE_URL, apiFetch } from '../../utils/api-client';
 
 export interface AiSuggestion {
@@ -50,6 +51,8 @@ interface SuggestionsPage {
   pageSize: number;
   totalPages: number;
   counts: Record<string, number> | null;
+  /** Produtos com cadastro quebrado no Bling (fora desta lista, aba própria). */
+  brokenFormat?: number | null;
 }
 
 interface ApprovalStatus {
@@ -281,6 +284,18 @@ export function AiApprovalPanel({
 
   return (
     <div className="space-y-3">
+      {(data?.brokenFormat ?? 0) > 0 && (
+        <Link
+          href="/problemas?filtro=quebrados"
+          className="flex items-center justify-between rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm text-text-primary hover:bg-amber-500/15"
+        >
+          <span>
+            Produtos com cadastro quebrado no Bling:{' '}
+            <span className="font-semibold tabular-nums">{(data?.brokenFormat ?? 0).toLocaleString('pt-BR')}</span>
+          </span>
+          <span className="font-semibold">→</span>
+        </Link>
+      )}
       <div className="flex flex-wrap gap-1 rounded-xl border border-border-color bg-bg-base p-1">
         {TABS.map((t) => (
           <button

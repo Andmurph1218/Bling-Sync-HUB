@@ -10,6 +10,7 @@ import { oauthRouter } from './routes/oauth.js';
 import { integrationsRouter } from './routes/integrations.js';
 import { adminSyncRouter } from './routes/admin-sync.js';
 import { aiEnrichmentRouter } from './routes/ai-enrichment.js';
+import { brokenFormatRouter } from './routes/broken-format.js';
 import { publishQueueRouter } from './routes/publish-queue.js';
 import { appCredentialsRouter } from './routes/app-credentials.js';
 import { matchingRouter } from './routes/matching.js';
@@ -52,6 +53,7 @@ export function createApp(): Express {
   app.use(integrationsRouter);
   app.use(adminSyncRouter);
   app.use(aiEnrichmentRouter);
+  app.use(brokenFormatRouter);
   app.use(publishQueueRouter);
   app.use(appCredentialsRouter);
   app.use(matchingRouter);

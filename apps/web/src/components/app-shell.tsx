@@ -32,6 +32,7 @@ import {
   Split,
   Sparkles,
   ScanSearch,
+  PackageX,
 } from 'lucide-react';
 import { apiFetch } from '../utils/api-client';
 import { ThemeToggle } from './theme-toggle';
@@ -159,6 +160,7 @@ const NAV_ITEMS: NavItem[] = [
   { group: 'problemas', href: '/problemas?filtro=divergencias', label: 'Divergências', shortLabel: 'Diverg.', icon: Split, allowedRoles: ['admin', 'fiscal_approver', 'operator'], isSubItem: true },
   { group: 'ia', href: '/problemas?filtro=aprovacao-ia', label: 'Aprovação IA', shortLabel: 'Aprov. IA', icon: Sparkles, allowedRoles: ['admin', 'fiscal_approver', 'operator'] },
   { group: 'ia', href: '/problemas?filtro=saneamento', label: 'Saneamento do Catálogo', shortLabel: 'Saneamento', icon: ScanSearch, allowedRoles: ['admin', 'fiscal_approver', 'operator'] },
+  { group: 'ia', href: '/problemas?filtro=quebrados', label: 'Cadastro Quebrado no Bling', shortLabel: 'Quebrados', icon: PackageX, allowedRoles: ['admin', 'operator'] },
   { group: 'integracoes', href: '/canais', label: 'Canais', shortLabel: 'Canais', icon: Sliders, allowedRoles: ['admin', 'operator'] },
   { group: 'integracoes', href: '/canais/depositos', label: 'Depósitos', shortLabel: 'Depósitos', icon: Warehouse, allowedRoles: ['admin', 'operator'], isSubItem: true },
   { group: 'integracoes', href: '/vinculos', label: 'Vínculos', shortLabel: 'Vínculos', icon: GitCompare, allowedRoles: ['admin', 'operator'] },
