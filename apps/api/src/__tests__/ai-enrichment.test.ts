@@ -160,6 +160,7 @@ import {
   setAiEnrichmentEnqueueForTests,
 } from '../queues/ai-enrichment-worker.js';
 import { logger } from '../lib/logger.js';
+import { ENRICH_INSTRUCTIONS, EnrichmentInput, parseEnrichmentResponse } from '../services/gemini-product-enrichment.js';
 import { GEMINI_CREDIT_EXHAUSTED_MESSAGE, isGeminiCreditExhausted } from '../services/gemini-enrichment.service.js';
 
 const app = createApp();
@@ -194,7 +195,24 @@ describe('fila e rotas de enriquecimento por IA', () => {
   const erpReads: string[] = [];
   let erpError: Error | null = null;
 
+  const fakeResponse = {
+    ncm: '85362000',
+    ncmJustificativa: 'Protetor de surtos',
+    descricaoComplementar: '<p>Descrição rica</p>',
+    seoTitle: 'Protetor Contra Surtos DPS 150V',
+    seoDescription: 'Protetor contra surtos DPS 150V. Proteja sua instalação — compre já!',
+    tags: ['protetor de surto', 'dps 150v'],
+    slug: 'protetor-surtos-dps-150v',
+    suggestedName: 'Protetor Contra Surtos DPS 150V',
+    nomeJustificativa: 'Padronizado',
+    weight: 500,
+    dimensions: '100x50x25',
+    brand: 'JH',
+    ean: null,
+    atributosJustificativa: 'EAN não encontrado com segurança',
+  };
   const fakeService = {
+    enrichProduct: async (input: EnrichmentInput) => parseEnrichmentResponse(JSON.stringify(fakeResponse), input),
     suggestNcm: async () => ({ ncm: '85362000', justification: 'Protetor de surtos' }),
     generateRichDescription: async () => '<p>Descrição rica</p>',
     detectDuplicate: async () => ({ duplicate: false, justification: '' }),
@@ -253,7 +271,19 @@ describe('fila e rotas de enriquecimento por IA', () => {
   });
 
   it('seleciona produtos sem NCM ou sem descrição, ignorando completos/arquivados e pendências', async () => {
-    await insertProduct({ erpId: '900', sku: 'CMP-1', name: 'Completo', ncm: '12345678', description: '<p>x</p>' });
+    const complete = await insertProduct({ erpId: '900', sku: 'CMP-1', name: 'Completo', ncm: '12345678', description: '<p>x</p>' });
+    await query(`UPDATE master_products SET seo_slug = 'completo' WHERE id = $1`, [complete]);
+    // Já avaliado pela IA há 60 dias e sem nada faltando: nunca volta à fila.
+    await query(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_name, status, reviewed_at) VALUES ($1, 'X', 'approved', $2)`,
+      [complete, new Date(Date.now() - 60 * 86_400_000).toISOString()]
+    );
+    // Falta NCM, mas teve sugestão revisada há 5 dias: o TTL de 30 dias segura.
+    const recent = await insertProduct({ erpId: '905', sku: 'TTL-1', name: 'Revisado agora' });
+    await query(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_ncm, status, reviewed_at) VALUES ($1, '12345678', 'rejected', $2)`,
+      [recent, new Date(Date.now() - 5 * 86_400_000).toISOString()]
+    );
     const missing = await insertProduct({ erpId: '901', sku: 'MIS-1', name: 'Sem dados' });
     await insertProduct({ erpId: '902', sku: 'ARQ-1', archived: true });
     await insertProduct({ erpId: '903', sku: 'INA-1', status: 'inactive' });
@@ -266,7 +296,10 @@ describe('fila e rotas de enriquecimento por IA', () => {
     const ids = await selectAiEnrichmentCandidates(50);
     expect(ids).toContain(missing);
     expect(ids).not.toContain(withPending);
+    expect(ids).not.toContain(recent);
     expect(ids).toHaveLength(1);
+    // AI_BATCH_SIZE=0: nenhum candidato.
+    expect(await selectAiEnrichmentCandidates(0)).toEqual([]);
   });
 
   it('o worker gera sugestão pendente só para os campos que faltam', async () => {
@@ -311,39 +344,50 @@ describe('fila e rotas de enriquecimento por IA', () => {
        VALUES ($1, 'JOB-2', true, 10, 5, 500, 100, 50, 25, '7891234567890', 'valid')`,
       [productId]
     );
-    const calls: Record<string, number> = {};
-    const spy = Object.fromEntries(
-      Object.entries(fakeService).map(([key, fn]) => [
-        key,
-        async (...args: unknown[]) => {
-          calls[key] = (calls[key] ?? 0) + 1;
-          return (fn as (...a: unknown[]) => unknown)(...args);
-        },
-      ])
-    );
+    const requests: EnrichmentInput[] = [];
+    const spy = {
+      enrichProduct: async (input: EnrichmentInput) => {
+        requests.push(input);
+        return fakeService.enrichProduct(input);
+      },
+    };
     const result = await processAiEnrichmentJob(productId, spy as never);
     expect(result.suggested).toBe(false);
-    // O nome é sempre avaliado; quando já está padronizado, nada é sugerido.
-    expect(calls).toEqual({ standardizeProductName: 1 });
+    // Uma chamada só, pedindo apenas o nome; já padronizado, nada é sugerido.
+    expect(requests.map((input) => input.fields)).toEqual([['name']]);
   });
 
-  it('falha isolada numa etapa não impede as demais sugestões', async () => {
+  it('1 chamada por produto: prefixo fixo no início, dados no fim; campo inválido vira null e o resto é aproveitado', async () => {
     const productId = await insertProduct({ erpId: '912', sku: 'JOB-3', name: 'Produto Falha' });
-    const flaky = {
-      ...fakeService,
-      generateSeoMetadata: async () => { throw new Error('gemini offline'); },
-      suggestMissingAttributes: async () => { throw new Error('gemini offline'); },
+    const prompts: string[] = [];
+    const client = {
+      generate: async (prompt: string) => {
+        prompts.push(prompt);
+        return JSON.stringify({ ...fakeResponse, ncm: '12', ean: '123', dimensions: '10 por 20' });
+      },
     };
-    const result = await processAiEnrichmentJob(productId, flaky as never);
+    const result = await processAiEnrichmentJob(productId, new GeminiEnrichmentService(client as never));
     expect(result.suggested).toBe(true);
-    const rows = await query<{ suggested_ncm: string | null; suggested_name: string | null; suggested_tags: unknown }>(
-      `SELECT suggested_ncm, suggested_name, suggested_tags FROM ai_enrichment_suggestions WHERE product_id = $1`,
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]!.startsWith(ENRICH_INSTRUCTIONS)).toBe(true);
+    expect(prompts[0]!.endsWith('["ncm","description","seo","name","attributes"]')).toBe(true);
+    const rows = await query<{
+      suggested_ncm: string | null; suggested_name: string | null; suggested_tags: unknown;
+      suggested_ean: string | null; suggested_dimensions: string | null; suggested_seo_title: string | null;
+    }>(
+      `SELECT suggested_ncm, suggested_name, suggested_tags, suggested_ean, suggested_dimensions, suggested_seo_title
+       FROM ai_enrichment_suggestions WHERE product_id = $1`,
       [productId]
     );
-    // SEO e atributos falharam → nulos; NCM, descrição e nome sobreviveram.
-    expect(rows.rows[0].suggested_ncm).toBe('85362000');
-    expect(rows.rows[0].suggested_name).toBe('Protetor Contra Surtos DPS 150V');
-    expect(rows.rows[0].suggested_tags).toBeNull();
+    // NCM com 2 dígitos, EAN com 3 e dimensão fora de LxAxP viram null; nome, tags e seoTitle são aproveitados.
+    expect(rows.rows[0]).toMatchObject({
+      suggested_ncm: null,
+      suggested_ean: null,
+      suggested_dimensions: null,
+      suggested_name: 'Protetor Contra Surtos DPS 150V',
+      suggested_seo_title: 'Protetor Contra Surtos DPS 150V',
+    });
+    expect(rows.rows[0].suggested_tags).toBeTruthy();
   });
 
   it('rota de lote enfileira os candidatos e exige admin', async () => {
@@ -523,18 +567,15 @@ describe('fila e rotas de enriquecimento por IA', () => {
     expect(isGeminiCreditExhausted(new Error('{"error":{"code":429}}'))).toBe(false);
 
     const calls: string[] = [];
-    const broke = Object.fromEntries(
-      ['suggestNcm', 'generateRichDescription', 'generateSeoMetadata', 'standardizeProductName', 'suggestMissingAttributes']
-        .map((name) => [name, async () => { calls.push(name); throw credit; }])
-    );
+    const broke = { enrichProduct: async () => { calls.push('enrichProduct'); throw credit; } };
     const productId = await insertProduct({ erpId: '960', sku: 'G402-1', name: 'Sem crédito' });
     resetGeminiCreditLogForTests();
     const errorSpy = vi.spyOn(logger, 'error');
     try {
       const result = await processAiEnrichmentJob(productId, broke as never);
       expect(result.suggested).toBe(false);
-      expect(calls).toEqual(['suggestNcm']);
-      expect(errorSpy).toHaveBeenCalledWith(GEMINI_CREDIT_EXHAUSTED_MESSAGE, expect.objectContaining({ step: 'ncm', productsAffected: 1 }));
+      expect(calls).toEqual(['enrichProduct']);
+      expect(errorSpy).toHaveBeenCalledWith(GEMINI_CREDIT_EXHAUSTED_MESSAGE, expect.objectContaining({ step: 'enrich', productsAffected: 1 }));
 
       // Dentro do mesmo minuto não repete; depois, um log com a contagem do intervalo.
       const now = Date.now();

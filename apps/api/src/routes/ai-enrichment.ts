@@ -4,10 +4,19 @@ import { requireRole } from '../auth/middleware.js';
 import { loadConnectors } from '../connectors/load.js';
 import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
-import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch, getAiQueue } from '../queues/ai-enrichment-worker.js';
+import {
+  enqueueAiTestBatch,
+  enqueueDedupScan,
+  enqueueFragileScan,
+  enqueueUsefulBatch,
+  getAiQueue,
+  pollGeminiBatchesNow,
+} from '../queues/ai-enrichment-worker.js';
+import { env } from '../config/env.js';
 import { enqueueApprovalBatch, enqueueResendBatch, enqueueShortResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
 import { approveSuggestion, brokenFormatReason, EMPTY_COMPOSITION_MESSAGE } from '../services/ai-approval.service.js';
 import { runDuplicateScan } from '../services/duplicate-detector.service.js';
+import { GeminiUsageUnavailableError, nextPacificMidnight, usageAlerts } from '../services/gemini-usage.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
 
 export const aiEnrichmentRouter = Router();
@@ -340,6 +349,51 @@ aiEnrichmentRouter.post('/api/admin/ai/suggestions/:id/approve', admin, async (r
 // ---------------------------------------------------------------------------
 // Saneamento: varreduras de duplicidade/fragilidade e arquivamento local.
 // ---------------------------------------------------------------------------
+
+/**
+ * Consumo do Gemini hoje (dia do Pacífico) contra o hard cap, custo estimado e
+ * alertas: 80% do limite e custo > 2x a média dos últimos 7 dias.
+ */
+aiEnrichmentRouter.get('/api/admin/ai/usage', reader, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const alerts = await usageAlerts();
+    res.json({
+      day: alerts.today.day,
+      calls: alerts.today.calls,
+      tokens: alerts.today.tokens,
+      inputTokens: alerts.today.input + alerts.today.batchInput,
+      outputTokens: alerts.today.output + alerts.today.batchOutput,
+      cachedTokens: alerts.today.cached,
+      costBrl: alerts.today.costBrl,
+      limits: { calls: env.AI_DAILY_CALL_LIMIT, tokens: env.AI_DAILY_TOKEN_LIMIT },
+      pctCalls: alerts.pctCalls,
+      pctTokens: alerts.pctTokens,
+      near: alerts.near,
+      capReached: alerts.capReached,
+      anomaly: alerts.anomaly,
+      average7dBrl: alerts.average7dBrl,
+      last7: alerts.last7.map((day) => ({ day: day.day, calls: day.calls, costBrl: day.costBrl })),
+      resumeAt: alerts.capReached ? nextPacificMidnight().toISOString() : null,
+      autoEnrich: env.AUTO_ENRICH_DAILY,
+      batchSize: env.AI_BATCH_SIZE,
+    });
+  } catch (error) {
+    if (error instanceof GeminiUsageUnavailableError) {
+      res.status(503).json({ error: 'usage_unavailable', message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+/** Verifica agora os lotes da Batch API (o polling automático roda de hora em hora). */
+aiEnrichmentRouter.post('/api/admin/ai/batches/poll', admin, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.json(await pollGeminiBatchesNow());
+  } catch (error) {
+    next(error);
+  }
+});
 
 /**
  * Scan de duplicidade sob demanda (o mesmo que roda a cada 6h). Pares fechados

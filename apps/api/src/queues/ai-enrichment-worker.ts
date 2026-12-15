@@ -1,4 +1,4 @@
-import { Queue, Worker } from 'bullmq';
+import { DelayedError, Job, Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { env } from '../config/env.js';
 import { query } from '../db/pool.js';
@@ -9,6 +9,14 @@ import {
   GeminiEnrichmentService,
   isGeminiCreditExhausted,
 } from '../services/gemini-enrichment.service.js';
+import { EnrichmentField, EnrichmentInput, ProductEnrichment } from '../services/gemini-product-enrichment.js';
+import { GeminiDailyCapError, GeminiUsageUnavailableError } from '../services/gemini-usage.service.js';
+import {
+  BatchDeps,
+  pollEnrichmentBatches,
+  startGeminiBatchPoller,
+  submitEnrichmentBatch,
+} from '../services/gemini-batch.service.js';
 import { deriveShortDescription } from '../services/short-description.js';
 import { recordDeadLetter } from './dead-letters.js';
 
@@ -60,14 +68,27 @@ async function enqueueProduct(productId: string): Promise<void> {
 }
 
 /**
- * Candidatos do lote: ativos, sem descrição OU sem NCM, e sem sugestão pendente.
+ * Candidatos do lote — só quem realmente precisa de algo:
+ *   sem NCM, sem descrição, sem slug de SEO, ou nunca avaliado pela IA (nome
+ *   ainda não padronizado).
+ * Fora: sugestão pendente, e sugestão revisada (aprovada/rejeitada) nos últimos
+ * AI_SUGGESTION_TTL_DAYS dias — "já processado" não volta ao Gemini.
  * Prioridade: 1) vendendo (estoque e preço > 0), 2) categoria mapeada, 3) sem imagem.
  * Tudo local — a fila de IA não toca o ERP.
  */
 export async function selectAiEnrichmentCandidates(limit: number): Promise<string[]> {
+  const size = Math.floor(limit);
+  if (!Number.isFinite(size) || size <= 0) return [];
+  const cutoff = new Date(Date.now() - env.AI_SUGGESTION_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const rows = await query<{ id: string }>(
     `SELECT mp.id::text AS id
      FROM master_products mp
+     LEFT JOIN (
+       SELECT product_id, count(*) AS total,
+              bool_or(status = 'pending') AS has_pending,
+              max(reviewed_at) AS last_reviewed
+       FROM ai_enrichment_suggestions GROUP BY product_id
+     ) sg ON sg.product_id = mp.id
      LEFT JOIN (
        SELECT master_product_id,
               bool_or(variant_status = 'active' AND COALESCE(price, 0) > 0 AND COALESCE(stock, 0) > 0) AS selling
@@ -80,17 +101,21 @@ export async function selectAiEnrichmentCandidates(limit: number): Promise<strin
      WHERE mp.catalog_status = 'active'
        AND mp.archived_at IS NULL
        AND trim(mp.erp_id) <> ''
-       AND (mp.description IS NULL OR trim(mp.description) = '' OR mp.ncm IS NULL OR trim(mp.ncm) = '')
-       AND mp.id NOT IN (
-         SELECT product_id FROM ai_enrichment_suggestions WHERE status = 'pending'
+       AND (
+         mp.ncm IS NULL OR trim(mp.ncm) = ''
+         OR mp.description IS NULL OR trim(mp.description) = ''
+         OR mp.seo_slug IS NULL OR trim(mp.seo_slug) = ''
+         OR sg.total IS NULL
        )
+       AND COALESCE(sg.has_pending, false) = false
+       AND (sg.last_reviewed IS NULL OR sg.last_reviewed < $2)
      ORDER BY
        COALESCE(sv.selling, false) DESC,
        (mp.hub_category_id IS NOT NULL) DESC,
        (COALESCE(im.imgs, 0) = 0) DESC,
        mp.erp_id ASC
      LIMIT $1`,
-    [Math.max(1, Math.floor(limit))]
+    [size, cutoff]
   );
   return rows.rows.map((row) => row.id);
 }
@@ -107,11 +132,34 @@ async function enqueueInChunks(productIds: string[]): Promise<void> {
   }
 }
 
-/** Enfileira até `AI_BATCH_SIZE` candidatos. Responde na hora; o Gemini roda no worker. */
-export async function enqueueAiTestBatch(): Promise<{ accepted: true; queued: number }> {
+let batchDepsOverride: Partial<BatchDeps> | null = null;
+
+/** Testes injetam cliente/armazenamento da Batch API simulados. */
+export function setGeminiBatchDepsForTests(deps: Partial<BatchDeps> | null): void {
+  batchDepsOverride = deps;
+}
+
+function batchDeps(): BatchDeps {
+  return { loadContext: loadEnrichmentContext, persist: persistEnrichment, ...(batchDepsOverride ?? {}) };
+}
+
+/**
+ * Enfileira até `AI_BATCH_SIZE` candidatos. Acima de AI_BATCH_API_MIN, vai
+ * pela Batch API (metade do preço); senão, 1 job síncrono por produto.
+ */
+export async function enqueueAiTestBatch(): Promise<{ accepted: true; queued: number; mode: 'sync' | 'batch'; batchJobs?: string[] }> {
   const productIds = await selectAiEnrichmentCandidates(env.AI_BATCH_SIZE);
+  if (productIds.length > env.AI_BATCH_API_MIN) {
+    const result = await submitEnrichmentBatch(productIds, batchDeps());
+    return { accepted: true, queued: result.submitted, mode: 'batch', batchJobs: result.jobs };
+  }
   await enqueueInChunks(productIds);
-  return { accepted: true, queued: productIds.length };
+  return { accepted: true, queued: productIds.length, mode: 'sync' };
+}
+
+/** Polling manual dos lotes da Batch API (o automático roda de hora em hora). */
+export async function pollGeminiBatchesNow(): Promise<Awaited<ReturnType<typeof pollEnrichmentBatches>>> {
+  return pollEnrichmentBatches(batchDeps());
 }
 
 // ---------------------------------------------------------------------------
@@ -247,7 +295,16 @@ export const AUTO_ENRICH_SCHEDULER_ID = 'auto-enrich-daily';
  * Nada vai ao Bling — as sugestões esperam a aprovação do operador.
  */
 export async function startAutoEnrichScheduler(): Promise<void> {
-  if (!env.AUTO_ENRICH_DAILY) return;
+  if (!env.AUTO_ENRICH_DAILY) {
+    // Desligado: remove qualquer agendamento que tenha ficado no Redis (antes ele seguia rodando).
+    for (const job of await getAiQueue().getRepeatableJobs()) {
+      if (job.name === 'auto-enrich') {
+        await getAiQueue().removeRepeatableByKey(job.key);
+        logger.info('Enriquecimento diário desligado: agendamento removido', { cron: job.pattern });
+      }
+    }
+    return;
+  }
   // Trocar AUTO_ENRICH_CRON cria um repeatable novo e deixa o antigo vivo no Redis
   // (foi assim que "0 3 * * *" seguiu ao lado de "0 3,12 * * *"). Só o cron atual fica.
   for (const job of await getAiQueue().getRepeatableJobs()) {
@@ -292,14 +349,35 @@ export function resetGeminiCreditLogForTests(): void {
   creditFailuresSinceLog = 0;
 }
 
+interface EnrichmentProduct {
+  id: string;
+  name: string | null;
+  description: string | null;
+  short_description: string | null;
+  brand: string | null;
+  category: string | null;
+  ncm: string | null;
+  erp_sku: string | null;
+  keywords: string[] | null;
+  meta_description: string | null;
+  seo_slug: string | null;
+  weight: number | null;
+  width: number | null;
+  height: number | null;
+  depth: number | null;
+  ean: string | null;
+}
+
+export type EnrichmentContext =
+  | { kind: 'ready'; product: EnrichmentProduct; input: EnrichmentInput }
+  | { kind: 'pending'; suggestionId: string }
+  | { kind: 'skip' };
+
 /**
- * Gera as sugestões de UM produto e grava em ai_enrichment_suggestions como 'pending'.
- * Não escreve no Bling nem no cadastro — a aprovação é decisão do operador.
+ * Lê o produto e monta o pedido único ao Gemini com só os campos que faltam.
+ * Mesma montagem para a chamada síncrona e para a Batch API.
  */
-export async function processAiEnrichmentJob(
-  productId: string,
-  service: GeminiEnrichmentService = new GeminiEnrichmentService()
-): Promise<{ suggested: boolean; suggestionId: string | null }> {
+export async function loadEnrichmentContext(productId: string): Promise<EnrichmentContext> {
   const rows = await query<{
     id: string;
     name: string | null;
@@ -321,7 +399,7 @@ export async function processAiEnrichmentJob(
     [productId]
   );
   const productRow = rows.rows[0];
-  if (!productRow) return { suggested: false, suggestionId: null };
+  if (!productRow) return { kind: 'skip' };
 
   const variant = await query<{
     weight: number | null;
@@ -337,110 +415,124 @@ export async function processAiEnrichmentJob(
      LIMIT 1`,
     [productId]
   );
-  const product = { ...productRow, ...(variant.rows[0] ?? { weight: null, width: null, height: null, depth: null, ean: null }) };
+  const product: EnrichmentProduct = {
+    ...productRow,
+    ...(variant.rows[0] ?? { weight: null, width: null, height: null, depth: null, ean: null }),
+  };
 
   const pending = await query<{ id: string }>(
     `SELECT id::text AS id FROM ai_enrichment_suggestions
      WHERE product_id = $1 AND status = 'pending' LIMIT 1`,
     [productId]
   );
-  if (pending.rows[0]) return { suggested: false, suggestionId: pending.rows[0].id };
+  if (pending.rows[0]) return { kind: 'pending', suggestionId: pending.rows[0].id };
 
   const name = product.name ?? '';
-  let suggestedNcm: string | null = null;
-  let ncmJustification = '';
-  let suggestedDescription: string | null = null;
-
-  // Cada etapa é isolada: uma falha no Gemini não pode derrubar as outras.
-  // Crédito esgotado (402) é diferente: as próximas etapas falhariam igual, então o job para de chamar.
-  let creditExhausted = false;
-  const tryStep = async <T>(step: string, fn: () => Promise<T>): Promise<T | null> => {
-    if (creditExhausted) return null;
-    try {
-      return await fn();
-    } catch (error) {
-      if (isGeminiCreditExhausted(error)) {
-        creditExhausted = true;
-        reportGeminiCreditExhausted(productId, step);
-        return null;
-      }
-      logger.warn('ia etapa falhou; seguindo para as demais', {
-        productId,
-        step,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return null;
-    }
-  };
-
-  if (!product.ncm?.trim()) {
-    const suggestion = await tryStep('ncm', () => service.suggestNcm(name, product.description));
-    suggestedNcm = suggestion?.ncm ?? null;
-    ncmJustification = suggestion?.justification ?? '';
-  }
-  if (!product.description?.trim()) {
-    suggestedDescription = await tryStep('description', () =>
-      service.generateRichDescription(name, product.brand, product.category)
-    );
-  }
-
-  // Descrição curta (descricaoCurta, texto puro): só quando o cadastro não tem
-  // nenhuma — nunca substitui a curta existente. É o recorte de abertura da
-  // descrição rica (sugerida agora ou já existente), sem outra chamada à IA.
-  const suggestedShortDescription = product.short_description?.trim()
-    ? null
-    : deriveShortDescription(suggestedDescription ?? product.description, name);
-
-  // SEO: só gera quando tags, meta description e slug estiverem todos vazios.
-  let seo: { tags: string[]; metaDescription: string | null; slug: string | null } | null = null;
+  const missingWeight = !product.weight || product.weight <= 0;
+  const missingDims =
+    !product.width || product.width <= 0 || !product.height || product.height <= 0 || !product.depth || product.depth <= 0;
   const hasSeo =
     (product.keywords?.length ?? 0) > 0 &&
     (product.meta_description?.trim().length ?? 0) >= 30 &&
     (product.seo_slug?.trim().length ?? 0) >= 5;
-  if (!hasSeo) {
-    seo = await tryStep('seo', () =>
-      service.generateSeoMetadata(name, product.brand, product.description, product.category)
-    );
-  }
 
-  // Nome padronizado — sempre avalia; a IA devolve o próprio nome quando já está bom.
-  const nameSuggestion = await tryStep('name', () =>
-    service.standardizeProductName(name, product.brand, product.erp_sku)
-  );
-  const suggestedName =
-    nameSuggestion?.suggestedName && nameSuggestion.suggestedName !== name
-      ? nameSuggestion.suggestedName
-      : null;
+  // Uma chamada só, pedindo apenas o que falta. O nome padronizado é avaliado
+  // na mesma chamada (custo marginal de saída, sem outra requisição).
+  const fields: EnrichmentField[] = [];
+  if (!product.ncm?.trim()) fields.push('ncm');
+  if (!product.description?.trim()) fields.push('description');
+  if (!hasSeo) fields.push('seo');
+  fields.push('name');
+  if (missingWeight || missingDims || !product.brand?.trim() || !product.ean?.trim()) fields.push('attributes');
 
-  // Atributos técnicos: só chama se algo estiver faltando.
-  let attributes: Awaited<ReturnType<GeminiEnrichmentService['suggestMissingAttributes']>> | null = null;
-  const missingWeight = !product.weight || product.weight <= 0;
-  const missingDims =
-    !product.width || product.width <= 0 || !product.height || product.height <= 0 || !product.depth || product.depth <= 0;
-  const missingBrand = !product.brand?.trim();
-  const missingEan = !product.ean?.trim();
-  if (missingWeight || missingDims || missingBrand || missingEan) {
-    attributes = await tryStep('attributes', () =>
-      // A variante guarda kg/cm (como o Bling); a IA trabalha em g/mm.
-      service.suggestMissingAttributes(name, {
-        weight: product.weight ? Math.round(Number(product.weight) * 1000) : product.weight,
-        dimensions:
-          !missingDims && product.width && product.height && product.depth
-            ? `${Math.round(Number(product.width) * 10)}x${Math.round(Number(product.height) * 10)}x${Math.round(Number(product.depth) * 10)}`
-            : null,
-        brand: product.brand,
-        ean: product.ean,
-      })
-    );
+  return {
+    kind: 'ready',
+    product,
+    input: {
+      name,
+      sku: product.erp_sku,
+      brand: product.brand,
+      category: product.category,
+      description: product.description,
+      fields,
+      known: {
+        // A variante guarda kg/cm (como o Bling); a IA trabalha em g/mm.
+        weightGrams: missingWeight ? null : Math.round(Number(product.weight) * 1000),
+        dimensionsMm: missingDims
+          ? null
+          : `${Math.round(Number(product.width) * 10)}x${Math.round(Number(product.height) * 10)}x${Math.round(Number(product.depth) * 10)}`,
+        brand: product.brand?.trim() || null,
+        ean: product.ean?.trim() || null,
+      },
+    },
+  };
+}
+
+/**
+ * Gera as sugestões de UM produto (1 chamada ao Gemini) e grava em
+ * ai_enrichment_suggestions como 'pending'. Não escreve no Bling nem no
+ * cadastro — a aprovação é decisão do operador.
+ */
+export async function processAiEnrichmentJob(
+  productId: string,
+  service: GeminiEnrichmentService = new GeminiEnrichmentService()
+): Promise<{ suggested: boolean; suggestionId: string | null }> {
+  const context = await loadEnrichmentContext(productId);
+  if (context.kind === 'pending') return { suggested: false, suggestionId: context.suggestionId };
+  if (context.kind === 'skip') return { suggested: false, suggestionId: null };
+  let enrichment: ProductEnrichment;
+  try {
+    enrichment = await service.enrichProduct(context.input);
+  } catch (error) {
+    // Hard cap: sobe para o processor mover o job para 'delayed' até o dia seguinte.
+    if (error instanceof GeminiDailyCapError || error instanceof GeminiUsageUnavailableError) throw error;
+    if (isGeminiCreditExhausted(error)) {
+      reportGeminiCreditExhausted(productId, 'enrich');
+      return { suggested: false, suggestionId: null };
+    }
+    logger.warn('ia enriquecimento falhou para o produto', {
+      productId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { suggested: false, suggestionId: null };
   }
+  return persistEnrichment(context.product, enrichment);
+}
+
+/** Grava a resposta (síncrona ou da Batch API) como sugestão pendente. */
+export async function persistEnrichment(
+  product: EnrichmentProduct,
+  enrichment: ProductEnrichment
+): Promise<{ suggested: boolean; suggestionId: string | null }> {
+  const productId = product.id;
+  const name = product.name ?? '';
+  const suggestedNcm = enrichment.ncm;
+  const ncmJustification = enrichment.ncmJustification;
+  const suggestedDescription = enrichment.richDescription;
+  // Curta só quando o cadastro não tem nenhuma (nunca substitui a do ERP).
+  // Sem descrição rica nova, recorta a abertura da descrição existente — sem IA.
+  const suggestedShortDescription = product.short_description?.trim()
+    ? null
+    : enrichment.shortDescription ?? deriveShortDescription(product.description, name);
+  const seo = { tags: enrichment.tags, metaDescription: enrichment.metaDescription, slug: enrichment.slug };
+  const suggestedName = enrichment.suggestedName;
+  const nameSuggestion = { justification: enrichment.nameJustification };
+  const attributes = {
+    weight: enrichment.weight,
+    dimensions: enrichment.dimensions,
+    brand: enrichment.brand,
+    ean: enrichment.ean,
+    justification: enrichment.attributesJustification,
+  };
 
   const hasContent =
     suggestedNcm ||
     suggestedDescription?.trim() ||
     suggestedShortDescription ||
     suggestedName ||
-    (seo && (seo.tags.length > 0 || seo.metaDescription || seo.slug)) ||
-    (attributes && (attributes.weight || attributes.dimensions || attributes.brand || attributes.ean));
+    enrichment.seoTitle ||
+    seo.tags.length > 0 || seo.metaDescription || seo.slug ||
+    attributes.weight || attributes.dimensions || attributes.brand || attributes.ean;
   if (!hasContent) return { suggested: false, suggestionId: null };
 
   const inserted = await query<{ id: string }>(
@@ -449,8 +541,8 @@ export async function processAiEnrichmentJob(
        suggested_name, name_justification,
        suggested_tags, suggested_meta_description, suggested_slug,
        suggested_weight, suggested_dimensions, suggested_brand, suggested_ean,
-       attributes_justification, model, suggested_short_description, status
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending')
+       attributes_justification, model, suggested_short_description, suggested_seo_title, status
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'pending')
      RETURNING id::text AS id`,
     [
       productId,
@@ -459,16 +551,17 @@ export async function processAiEnrichmentJob(
       suggestedDescription,
       suggestedName,
       suggestedName ? nameSuggestion?.justification ?? null : null,
-      seo && seo.tags.length > 0 ? JSON.stringify(seo.tags) : null,
-      seo?.metaDescription ?? null,
-      seo?.slug ?? null,
-      attributes?.weight ?? null,
-      attributes?.dimensions ?? null,
-      attributes?.brand ?? null,
-      attributes?.ean ?? null,
-      attributes?.justification ?? null,
+      seo.tags.length > 0 ? JSON.stringify(seo.tags) : null,
+      seo.metaDescription,
+      seo.slug,
+      attributes.weight,
+      attributes.dimensions,
+      attributes.brand,
+      attributes.ean,
+      attributes.justification,
       env.GEMINI_MODEL,
       suggestedShortDescription,
+      enrichment.seoTitle,
     ]
   );
   return { suggested: true, suggestionId: inserted.rows[0]?.id ?? null };
@@ -477,31 +570,20 @@ export async function processAiEnrichmentJob(
 /** Worker BullMQ: 1 job por produto, 1 por vez, no máximo 1 a cada 2 s. */
 export function startAiEnrichmentWorker(): Worker<AiEnrichJob> {
   if (worker) return worker;
+  startGeminiBatchPoller(batchDeps());
   worker = new Worker<AiEnrichJob>(
     AI_ENRICHMENT_QUEUE_NAME,
-    async (job) => {
-      if (job.name === 'auto-enrich') {
-        const result = await enqueueAiTestBatch();
-        logger.info('ia enriquecimento diário disparado', { jobId: job.id, queued: result.queued });
-        return;
-      }
-      if (job.name === 'dedup' && job.data.alertId) {
-        const result = await processDedupJob(job.data.alertId);
-        logger.info('ia dedup processado', { jobId: job.id, alertId: job.data.alertId, verdict: result.verdict });
-        return;
-      }
-      if (job.name === 'fragile' && job.data.productId) {
-        const result = await processFragileJob(job.data.productId);
-        logger.info('ia frágil processado', { jobId: job.id, productId: job.data.productId, verdict: result.verdict });
-        return;
-      }
-      if (job.data.productId) {
-        const result = await processAiEnrichmentJob(job.data.productId);
-        logger.info('ia sugestão processada', {
-          jobId: job.id,
-          productId: job.data.productId,
-          suggested: result.suggested,
-        });
+    async (job, token) => {
+      try {
+        await runAiJob(job);
+      } catch (error) {
+        if (error instanceof GeminiDailyCapError || error instanceof GeminiUsageUnavailableError) {
+          // Hard cap (ou contador indisponível): o job espera em 'delayed', não vira 'failed'.
+          const resumeAt = error instanceof GeminiDailyCapError ? error.resumeAt.getTime() : Date.now() + 5 * 60_000;
+          await job.moveToDelayed(resumeAt, token);
+          throw new DelayedError();
+        }
+        throw error;
       }
     },
     {
@@ -525,4 +607,30 @@ export function startAiEnrichmentWorker(): Worker<AiEnrichJob> {
     });
   });
   return worker;
+}
+
+async function runAiJob(job: Job<AiEnrichJob>): Promise<void> {
+  if (job.name === 'auto-enrich') {
+    const result = await enqueueAiTestBatch();
+    logger.info('ia enriquecimento diário disparado', { jobId: job.id, queued: result.queued });
+    return;
+  }
+  if (job.name === 'dedup' && job.data.alertId) {
+    const result = await processDedupJob(job.data.alertId);
+    logger.info('ia dedup processado', { jobId: job.id, alertId: job.data.alertId, verdict: result.verdict });
+    return;
+  }
+  if (job.name === 'fragile' && job.data.productId) {
+    const result = await processFragileJob(job.data.productId);
+    logger.info('ia frágil processado', { jobId: job.id, productId: job.data.productId, verdict: result.verdict });
+    return;
+  }
+  if (job.data.productId) {
+    const result = await processAiEnrichmentJob(job.data.productId);
+    logger.info('ia sugestão processada', {
+      jobId: job.id,
+      productId: job.data.productId,
+      suggested: result.suggested,
+    });
+  }
 }

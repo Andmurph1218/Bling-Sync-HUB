@@ -46,7 +46,19 @@ const envSchema = z.object({
     .transform((value) => value === 'true'),
   GEMINI_API_KEY: z.string().optional().default(''),
   GEMINI_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
-  AI_BATCH_SIZE: z.coerce.number().int().positive().max(10000).default(200),
+  /** 0 = nenhum produto enfileirado por lote/cron (contenção de custo). */
+  AI_BATCH_SIZE: z.coerce.number().int().min(0).max(10000).default(200),
+  /** Hard cap diário do Gemini (dia do Pacífico, como a cota do Google). Contador no Redis. */
+  AI_DAILY_CALL_LIMIT: z.coerce.number().int().min(0).default(3000),
+  AI_DAILY_TOKEN_LIMIT: z.coerce.number().int().min(0).default(5_000_000),
+  /** Estimativa de custo (ajuste pela fatura do AI Studio). Batch API cobra metade. */
+  AI_PRICE_INPUT_USD_PER_MTOK: z.coerce.number().min(0).default(0.1),
+  AI_PRICE_OUTPUT_USD_PER_MTOK: z.coerce.number().min(0).default(0.4),
+  AI_USD_BRL: z.coerce.number().positive().default(5.5),
+  /** Lotes com mais produtos que isso vão pela Batch API (50% mais barata, assíncrona). */
+  AI_BATCH_API_MIN: z.coerce.number().int().min(1).default(100),
+  /** Produto com sugestão revisada (aprovada/rejeitada) nesse período não volta à IA. */
+  AI_SUGGESTION_TTL_DAYS: z.coerce.number().int().min(0).default(30),
   AUTO_ENRICH_CRON: z.string().min(9).default('0 3,12 * * *'),
   /** Dias em que um par de duplicidade fechado com veredito não é reaberto pelo detector. */
   DEDUP_VERDICT_TTL_DAYS: z.coerce.number().int().min(0).max(3650).default(30),

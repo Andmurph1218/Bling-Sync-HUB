@@ -36,6 +36,11 @@ const home = {
   ],
   linkedNuvemshop: 80, channels: [], livePublishing: false,
 };
+const geminiUsageFixture = {
+  day: '2026-12-15', calls: 2480, tokens: 3_100_000, costBrl: 4.37,
+  limits: { calls: 3000, tokens: 5_000_000 }, pctCalls: 83, pctTokens: 62,
+  near: true, capReached: false, anomaly: false, average7dBrl: 6.1, resumeAt: null, autoEnrich: false,
+};
 const aiBacklogFixture = { totalActive: 32853, missingNcm: 300, missingDescription: 20000, pendingSuggestions: 2608, backlog: 22532, progressPct: 31 };
 const pilotFixture = {
   catalog: { totalActive: 32853, avgCompleteness: 68, ready100: 120 },
@@ -66,6 +71,7 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
     else if (path === '/api/dashboard/operational-state') data = operational;
     else if (path === '/api/catalog/home') data = home;
     else if (path === '/api/ai/backlog') data = aiBacklogFixture;
+    else if (path === '/api/admin/ai/usage') data = geminiUsageFixture;
     else if (path === '/api/pilot/status') data = pilotFixture;
     else if (path === '/api/admin/sync-status') data = { status: 'idle', total: 0, processed: 0 };
     else if (path === '/api/duplicates') data = { total: 0, items: [] };
@@ -151,6 +157,12 @@ for (const theme of ['light', 'dark'] as const) {
       const backlog = page.getByRole('region', { name: 'Backlog de IA' });
       await expect(backlog).toContainText('22.532');
       await expect(backlog.getByRole('link', { name: /2\.608 sugestões aguardando aprovação/ })).toHaveAttribute('href', '/problemas?filtro=aprovacao-ia');
+      // Consumo do Gemini contra o hard cap; em 80% aparece o toast de alerta.
+      const usage = backlog.getByLabel('Consumo do Gemini hoje');
+      await expect(usage).toContainText('2.480 chamadas · 3,1 mi tokens · ~R$');
+      await expect(usage).toContainText('Limite: 3.000 chamadas / 5 mi tokens (83%)');
+      await expect(usage).toContainText('enriquecimento automático desligado');
+      await expect(page.getByText('Gemini: 80% do limite diário')).toBeVisible();
       const channelsCard = page.getByRole('region', { name: 'Canais' });
       await expect(channelsCard).toContainText('vinculados na Nuvemshop');
       await expect(channelsCard.getByRole('button', { name: 'Por que Mercado Livre está pausado?' })).toBeVisible();

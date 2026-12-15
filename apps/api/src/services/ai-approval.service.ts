@@ -17,6 +17,7 @@ export interface SuggestionRow {
   name_justification: string | null;
   suggested_tags: string[] | string | null;
   suggested_meta_description: string | null;
+  suggested_seo_title?: string | null;
   suggested_slug: string | null;
   suggested_weight: number | null;
   suggested_dimensions: string | null;
@@ -111,7 +112,7 @@ export async function findSuggestion(id: string): Promise<SuggestionRow | null> 
             mp.name AS product_name, mp.erp_sku AS product_sku,
             s.suggested_ncm, s.ncm_justification, s.suggested_description, s.suggested_short_description,
             s.suggested_name, s.name_justification,
-            s.suggested_tags, s.suggested_meta_description, s.suggested_slug,
+            s.suggested_tags, s.suggested_meta_description, s.suggested_slug, s.suggested_seo_title,
             s.suggested_weight, s.suggested_dimensions, s.suggested_brand, s.suggested_ean,
             s.attributes_justification,
             s.model, s.status, s.created_at, s.bling_sync_status, s.bling_short_sync_status,
@@ -152,6 +153,7 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
     suggestion.suggested_name?.trim() ||
     (tags?.length ?? 0) > 0 ||
     suggestion.suggested_meta_description?.trim() ||
+    suggestion.suggested_seo_title?.trim() ||
     suggestion.suggested_slug?.trim() ||
     suggestion.suggested_weight ||
     suggestion.suggested_dimensions?.trim() ||
@@ -219,6 +221,12 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
       await client.query(
         `UPDATE master_products SET keywords = $2, updated_at = now() WHERE id = $1`,
         [suggestion.product_id, tags]
+      );
+    }
+    if (suggestion.suggested_seo_title?.trim()) {
+      await client.query(
+        `UPDATE master_products SET seo_title = $2, updated_at = now() WHERE id = $1`,
+        [suggestion.product_id, suggestion.suggested_seo_title.trim()]
       );
     }
     if (suggestion.suggested_meta_description?.trim()) {

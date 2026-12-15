@@ -36,9 +36,10 @@ export async function buildNuvemshopDraft(productId: string): Promise<ListingDra
     keywords: unknown;
     meta_description: string | null;
     seo_slug: string | null;
+    seo_title: string | null;
   }>(
     `SELECT id, erp_sku, name, brand, description, short_description, hub_category_id,
-            keywords, meta_description, seo_slug
+            keywords, meta_description, seo_slug, seo_title
      FROM master_products
      WHERE id = $1 AND catalog_status = 'active'`,
     [productId]

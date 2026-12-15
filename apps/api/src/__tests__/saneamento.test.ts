@@ -431,7 +431,11 @@ describe('saneamento do catálogo — duplicidades e cadastros frágeis', () => 
     try {
       const missing = await insertProduct({ erpId: '001', sku: 'MISS-1', name: 'Produto sem ncm' });
       const full = await insertProduct({ erpId: '002', sku: 'FULL-1', name: 'Produto completo' });
-      await query(`UPDATE master_products SET ncm = '12345678', description = 'Descrição completa' WHERE id = $1`, [full]);
+      await query(`UPDATE master_products SET ncm = '12345678', description = 'Descrição completa', seo_slug = 'produto-completo' WHERE id = $1`, [full]);
+      await query(
+        `INSERT INTO ai_enrichment_suggestions (product_id, suggested_name, status, reviewed_at) VALUES ($1, 'X', 'approved', $2)`,
+        [full, new Date(Date.now() - 60 * 86_400_000).toISOString()]
+      );
       const archived = await insertProduct({ erpId: '003', sku: 'ARC-1', name: 'Arquivado', archived: true });
 
       const res = await request(app)

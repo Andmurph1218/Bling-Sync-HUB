@@ -1,19 +1,44 @@
 import sanitizeHtml from 'sanitize-html';
 import { z } from 'zod';
 import { env } from '../config/env.js';
+import { recordGeminiUsage, reserveGeminiCalls, TokenUsage } from './gemini-usage.service.js';
+import {
+  buildEnrichmentPrompt,
+  EnrichmentInput,
+  parseEnrichmentResponse,
+  ProductEnrichment,
+} from './gemini-product-enrichment.js';
 
 /** Mínimo que o serviço precisa do cliente Gemini. Testes injetam um fake; produção usa o SDK. */
 export interface GeminiTextClient {
   generate(prompt: string, options?: { json?: boolean }): Promise<string>;
 }
 
-interface GoogleGenAIInstance {
+export interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  cachedContentTokenCount?: number;
+  totalTokenCount?: number;
+  thoughtsTokenCount?: number;
+}
+
+export interface GoogleGenAIInstance {
   models: {
     generateContent(input: {
       model: string;
       contents: string;
       config?: { responseMimeType?: string };
-    }): Promise<{ text?: string }>;
+    }): Promise<{ text?: string; usageMetadata?: GeminiUsageMetadata }>;
+  };
+}
+
+export function tokenUsageOf(meta: GeminiUsageMetadata | undefined): TokenUsage {
+  return {
+    prompt: meta?.promptTokenCount ?? 0,
+    // Tokens de raciocínio são cobrados como saída.
+    output: (meta?.candidatesTokenCount ?? 0) + (meta?.thoughtsTokenCount ?? 0),
+    cached: meta?.cachedContentTokenCount ?? 0,
+    total: meta?.totalTokenCount ?? null,
   };
 }
 
@@ -34,13 +59,24 @@ export class GoogleGenAITextClient implements GeminiTextClient {
     return this.ai;
   }
 
+  /** Testes injetam o SDK simulado; produção carrega o real sob demanda. */
+  setInstanceForTests(instance: GoogleGenAIInstance): void {
+    this.ai = instance;
+  }
+
+  /**
+   * Toda chamada real passa pelo hard cap diário: reserva antes (lança
+   * GeminiDailyCapError sem chamar) e registra os tokens da resposta depois.
+   */
   async generate(prompt: string, options?: { json?: boolean }): Promise<string> {
+    await reserveGeminiCalls(1);
     const ai = await this.client();
     const response = await ai.models.generateContent({
       model: this.model,
       contents: prompt,
       config: options?.json ? { responseMimeType: 'application/json' } : undefined,
     });
+    await recordGeminiUsage(tokenUsageOf(response.usageMetadata)).catch(() => undefined);
     return response.text ?? '';
   }
 }
@@ -179,6 +215,12 @@ export class GeminiEnrichmentService {
     if (this.client) return this.client;
     if (!this.apiKey.trim()) throw new Error(geminiNotConfiguredMessage());
     return new GoogleGenAITextClient(this.apiKey, this.model);
+  }
+
+  /** UMA chamada com todos os campos pedidos (ver gemini-product-enrichment.ts). */
+  async enrichProduct(input: EnrichmentInput): Promise<ProductEnrichment> {
+    const text = await this.resolvedClient().generate(buildEnrichmentPrompt(input), { json: true });
+    return parseEnrichmentResponse(text, input);
   }
 
   /** Sugere um NCM de 8 dígitos. Resposta fora do formato vira `null` — nunca inventamos dígitos. */

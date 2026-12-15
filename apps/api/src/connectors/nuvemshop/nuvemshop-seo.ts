@@ -52,12 +52,15 @@ export function buildChannelSeo(product: {
   meta_description: string | null;
   keywords: unknown;
   seo_slug: string | null;
+  /** seoTitle aprovado no HUB; sem ele, o título SEO deriva do nome. */
+  seo_title?: string | null;
 }): ChannelSeo | undefined {
   const description = product.meta_description?.trim() ? clip(product.meta_description, NUVEMSHOP_SEO_DESCRIPTION_MAX) : '';
   const tags = [...new Set(parseKeywords(product.keywords))].join(', ');
   const handle = product.seo_slug?.trim() ? slugify(product.seo_slug) : '';
   if (!description && !tags && !handle) return undefined;
-  const title = product.name?.trim() ? clip(product.name, NUVEMSHOP_SEO_TITLE_MAX) : '';
+  const titleSource = product.seo_title?.trim() || product.name?.trim() || '';
+  const title = titleSource ? clip(titleSource, NUVEMSHOP_SEO_TITLE_MAX) : '';
   return {
     ...(title ? { title } : {}),
     ...(description ? { description } : {}),

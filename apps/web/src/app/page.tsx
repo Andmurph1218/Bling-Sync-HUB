@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Tooltip } from '@base-ui/react/tooltip';
 import {
@@ -21,6 +21,7 @@ import {
 import { Toaster, ToastMessage } from '../components/toaster';
 import { fetchOperationalState, OperationalStatePayload } from '../utils/operational-state';
 import { apiFetch } from '../utils/api-client';
+import { GeminiUsage, GeminiUsageLine, geminiUsageAlert } from '../components/home/gemini-usage';
 import { useCurrentRole } from '../components/app-shell';
 import { BrandLogo } from '../components/brand-logo';
 import { Button } from '../components/ui/button';
@@ -175,6 +176,8 @@ export default function HomePage() {
   const [aiStarting, setAiStarting] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [aiBacklog, setAiBacklog] = useState<AiBacklog | null>(null);
+  const [geminiUsage, setGeminiUsage] = useState<GeminiUsage | null>(null);
+  const usageAlertShown = useRef(false);
   const [goLive, setGoLive] = useState<GoLiveStatus | null>(null);
   const [pilotBusy, setPilotBusy] = useState(false);
 
@@ -192,11 +195,12 @@ export default function HomePage() {
 
   const loadState = async () => {
     setLoading(true);
-    const [operational, home, backlog, pilot] = await Promise.allSettled([
+    const [operational, home, backlog, pilot, usage] = await Promise.allSettled([
       fetchOperationalState(),
       apiFetch<CatalogHome>('/api/catalog/home'),
       apiFetch<AiBacklog>('/api/ai/backlog'),
       apiFetch<GoLiveStatus>('/api/pilot/status'),
+      apiFetch<GeminiUsage>('/api/admin/ai/usage'),
     ]);
     setState(operational.status === 'fulfilled' ? operational.value : null);
     setLoadError(operational.status === 'fulfilled' ? null : 'Não foi possível ler o banco. Nenhum número de exemplo é exibido.');
@@ -205,6 +209,13 @@ export default function HomePage() {
     // Viewer sem permissão não vê backlog nem Go-Live.
     setAiBacklog(backlog.status === 'fulfilled' ? backlog.value : null);
     setGoLive(pilot.status === 'fulfilled' ? pilot.value : null);
+    const usageValue = usage.status === 'fulfilled' ? usage.value : null;
+    setGeminiUsage(usageValue);
+    const usageAlert = usageValue ? geminiUsageAlert(usageValue) : null;
+    if (usageAlert && !usageAlertShown.current) {
+      usageAlertShown.current = true;
+      toast('warning', usageAlert.title, usageAlert.body);
+    }
     setLoading(false);
   };
 
@@ -447,6 +458,7 @@ export default function HomePage() {
                 </div>
                 <span className="text-xs tabular-nums text-text-muted">{aiBacklog.progressPct.toLocaleString('pt-BR')}%</span>
               </div>
+              {geminiUsage && <GeminiUsageLine usage={geminiUsage} />}
             </DashCard>
           )}
 
