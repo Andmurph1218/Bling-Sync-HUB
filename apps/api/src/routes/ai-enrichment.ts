@@ -6,14 +6,6 @@ import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
 import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch, getAiQueue } from '../queues/ai-enrichment-worker.js';
 import { enqueueApprovalBatch, enqueueResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
-import {
-  enqueueSeoPushBatch,
-  getSeoPushStatus,
-  pauseSeoBatch,
-  previewSeoPush,
-  resumeSeoBatch,
-  startSeoRollback,
-} from '../queues/seo-nuvemshop-worker.js';
 import { approveSuggestion, brokenFormatReason, EMPTY_COMPOSITION_MESSAGE } from '../services/ai-approval.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
 
@@ -196,111 +188,6 @@ aiEnrichmentRouter.post('/api/admin/ai/resend-descriptions', admin, async (req: 
     }
     const result = await enqueueResendBatch(body.data, req.user?.id ?? null);
     res.status(202).json({ accepted: true, ...result });
-  } catch (error) {
-    next(error);
-  }
-});
-
-/**
- * Preview (dry-run) do envio de SEO: lê até 200 anúncios na Nuvemshop (1 GET de
- * cota da Nuvemshop cada, nenhum do Bling) e classifica em
- * will_overwrite / will_preserve / will_fill / will_skip, sem gravar nada.
- */
-aiEnrichmentRouter.get('/api/admin/ai/seo-push-preview', admin, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const limit = Math.max(1, Math.min(200, Math.floor(Number(req.query.limit)) || 50));
-    res.json(await previewSeoPush(limit));
-  } catch (error) {
-    next(error);
-  }
-});
-
-/**
- * SEO aprovado no HUB → anúncios já vinculados na Nuvemshop, modo seguro
- * (default e único): substitui só SEO do modelo automático, preenche vazio,
- * preserva edição manual, nunca altera handle, backup antes de cada PUT.
- * Nada vai ao Bling nem ao Mercado Livre. `productIds` restringe a poucos
- * produtos (validação); sem eles, exige `limit`. Responde 202.
- */
-aiEnrichmentRouter.post('/api/admin/ai/resend-seo-nuvemshop', admin, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const body = z.object({
-      productIds: z.array(z.string().uuid()).min(1).max(50_000).optional(),
-      limit: z.number().int().min(1).max(50_000).optional(),
-      mode: z.literal('safe').optional().default('safe'),
-    }).safeParse(req.body ?? {});
-    if (!body.success) {
-      res.status(400).json({ error: 'invalid_payload', message: 'Envie productIds (uuid) ou um limit entre 1 e 50.000.' });
-      return;
-    }
-    if (!body.data.productIds && !body.data.limit) {
-      res.status(400).json({ error: 'limit_required', message: 'Informe productIds ou limit — o envio em massa exige um teto explícito.' });
-      return;
-    }
-    const result = await enqueueSeoPushBatch(
-      { productIds: body.data.productIds, limit: body.data.limit },
-      req.user?.id ?? null
-    );
-    res.status(202).json({ accepted: true, mode: body.data.mode, ...result });
-  } catch (error) {
-    next(error);
-  }
-});
-
-/** Pausa o lote de SEO: para de alimentar a fila; os já enfileirados (≤ 100) terminam. */
-aiEnrichmentRouter.post('/api/admin/ai/seo-push-pause', admin, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const batchId = String(req.query.batchId ?? req.body?.batchId ?? '');
-    if (!(await pauseSeoBatch(batchId))) {
-      res.status(409).json({ error: 'not_running', message: 'O lote não está em andamento.' });
-      return;
-    }
-    res.json({ paused: true, batchId });
-  } catch (error) {
-    next(error);
-  }
-});
-
-aiEnrichmentRouter.post('/api/admin/ai/seo-push-resume', admin, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const batchId = String(req.query.batchId ?? req.body?.batchId ?? '');
-    if (!(await resumeSeoBatch(batchId))) {
-      res.status(409).json({ error: 'not_paused', message: 'O lote não está pausado.' });
-      return;
-    }
-    res.json({ resumed: true, batchId });
-  } catch (error) {
-    next(error);
-  }
-});
-
-/**
- * Rollback de um lote de envio: restaura os valores anteriores gravados em
- * seo_overwrite_log, só onde a Nuvemshop ainda tem o valor que o HUB gravou.
- */
-aiEnrichmentRouter.post('/api/admin/ai/seo-rollback', admin, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const batchId = String(req.query.batchId ?? req.body?.batchId ?? '');
-    const result = await startSeoRollback(batchId, req.user?.id ?? null);
-    if (!result) {
-      res.status(404).json({ error: 'not_found', message: 'Lote de envio de SEO não encontrado.' });
-      return;
-    }
-    res.status(202).json({ accepted: true, ...result });
-  } catch (error) {
-    next(error);
-  }
-});
-
-/** Progresso do envio de SEO: { total, processed, sent, skipped, failed }. */
-aiEnrichmentRouter.get('/api/admin/ai/seo-push-status', reader, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const status = await getSeoPushStatus(req.query.batchId ? String(req.query.batchId) : undefined);
-    if (!status) {
-      res.status(404).json({ error: 'not_found', message: 'Nenhum envio de SEO encontrado.' });
-      return;
-    }
-    res.json(status);
   } catch (error) {
     next(error);
   }

@@ -84,13 +84,6 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
     };
     else if (path === '/api/admin/ai/suggestions/approve-batch') data = { accepted: true, batchId: 'b1', queued: 1, skipped: 0 };
     else if (path === '/api/admin/ai/approval-status') data = { id: 'b1', running: false, total: 1, processed: 1, succeeded: 1, failed: 0, errors: [] };
-    else if (path === '/api/admin/ai/seo-push-status') data = { id: 'sb1', kind: 'push', status: 'done', running: false, paused: false, total: 3, processed: 3, sent: 2, skipped: 1, failed: 0, items: [{ sku: 'SEO-1', status: 'succeeded', detail: 'modelo substituído · enviados: seo_title' }] };
-    else if (path === '/api/admin/ai/seo-push-preview') data = {
-      total: 20, will_overwrite: 17, will_preserve: 2, will_fill: 1, will_skip: 0, errors: 0,
-      sample: [{ sku: 'SEO-1', classification: 'overwrite', current: { seo_title: '20-25A - Disjuntor Motor | JHSHOPPING' }, will_be: { seo_title: 'Disjuntor Motor 20-25A JNG' } }],
-    };
-    else if (path === '/api/admin/ai/resend-seo-nuvemshop') data = { accepted: true, batchId: 'sb2', queued: 100, skipped: 0 };
-    else if (path === '/api/admin/ai/seo-rollback') data = { accepted: true, batchId: 'sb3', queued: 2 };
     else if (path === '/api/admin/ai/enrich-batch-catalog') data = { accepted: true, queued: 5000 };
     else if (path === '/api/admin/ai/saneamento') data = {
       duplicates: [{
@@ -553,28 +546,6 @@ test('problemas: lote de IA envia 5.000 produtos e painel aprova e rejeita suges
   await page.getByRole('button', { name: 'Aprovar', exact: true }).click();
   await approve;
   await expect(page.getByRole('status').filter({ hasText: 'gravada no Bling' })).toBeVisible();
-});
-
-test('problemas: aba SEO mostra preview do envio à Nuvemshop, executa em modo seguro e oferece desfazer', async ({ page }) => {
-  await fixtures(page, 'light');
-  page.on('dialog', (dialog) => void dialog.accept());
-  await page.goto(`${base}/problemas?filtro=aprovacao-ia`);
-  await page.getByRole('button', { name: /^SEO/ }).click();
-  const card = page.getByRole('region', { name: 'Envio de SEO para a Nuvemshop' });
-  await expect(card).toContainText('A URL do anúncio nunca muda');
-  await expect(card).toContainText('Gasta 1 leitura de cota da Nuvemshop por anúncio');
-
-  const preview = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/ai/seo-push-preview' && new URL(req.url()).searchParams.get('limit') === '20');
-  await card.getByRole('button', { name: 'Gerar preview' }).click();
-  await preview;
-  await expect(card).toContainText('Modelo automático → substituído');
-  await expect(card).toContainText('Disjuntor Motor 20-25A JNG');
-
-  const run = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/ai/resend-seo-nuvemshop'
-    && req.postDataJSON()?.mode === 'safe' && req.postDataJSON()?.limit === 100);
-  await card.getByRole('button', { name: 'Executar envio seguro' }).click();
-  await run;
-  await expect(card.getByRole('button', { name: 'Desfazer este lote' })).toBeVisible();
 });
 
 test('problemas: aba Saneamento lista duplicidades e frágeis, arquiva sem tocar o ERP', async ({ page }) => {

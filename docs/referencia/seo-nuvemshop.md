@@ -1,39 +1,31 @@
-# SEO na Nuvemshop — implementado
+# SEO na Nuvemshop
 
-Investigação de 14/12/2026, **implementada** na mesma data (decisão do operador: o SEO vive no HUB e vai para a Nuvemshop). Comportamento atual em `docs/arquitetura-reversa.md`; código em `connectors/nuvemshop/nuvemshop-seo.ts` e `queues/seo-nuvemshop-worker.ts`.
+SEO é dado de conteúdo do HUB (PIM). É enviado ao marketplace **somente** quando o operador publica o produto. Não existe push em massa de SEO nem atualização de SEO de anúncio existente fora do fluxo de publicação. O Bling não recebe SEO (API v3 não tem os campos). O Mercado Livre não tem campo de SEO. O único destino real é a Nuvemshop, na criação (POST /products).
+
+Implementado só na criação do anúncio: `buildNuvemshopDraft` → `buildNuvemshopProductBody` (`connectors/nuvemshop/`). Comportamento atual em `docs/arquitetura-reversa.md`.
 
 ## Campos aceitos pelo produto (API 2025-03)
 
-| Campo | Formato | Limite |
+| Campo | Formato real | Limite |
 | --- | --- | --- |
-| `seo_title` | string | 70 caracteres |
-| `seo_description` | string | 320 caracteres |
-| `tags` | string única, termos separados por vírgula | — |
+| `seo_title` | objeto por idioma, ex.: `{ "pt": "…" }` | 70 caracteres |
+| `seo_description` | objeto por idioma | 320 caracteres |
+| `tags` | string única, termos separados por vírgula (a loja grava em ordem alfabética) | — |
 | `handle` | objeto por idioma, ex.: `{ "pt": "master-ball" }` — é a URL do produto | — |
 
-Não existem `meta_description` nem `slug` com esses nomes.
+Não existem `meta_description` nem `slug` com esses nomes. A documentação da Nuvemshop mostra `seo_title`/`seo_description` como string, mas a leitura real devolve objeto por idioma.
 
-## Mapeamento
+## Mapeamento usado na publicação
 
 | HUB | Nuvemshop |
 | --- | --- |
+| nome padronizado, cortado em 70 caracteres | `seo_title` |
 | `master_products.meta_description` (120–155 caracteres) | `seo_description` |
 | `master_products.keywords` (`text[]`) | `tags`, juntando com `", "` |
 | `master_products.seo_slug` | `handle.pt` |
-| nome padronizado, cortado em 70 caracteres | `seo_title` |
 
-## Endpoints
+Sem SEO aprovado no HUB, os campos são omitidos do `POST /products` (nunca `null`).
 
-- `POST /products` aceita os quatro campos na criação; `buildNuvemshopProductBody` os inclui.
-- `PUT /products/{id}` altera só os campos enviados. Exceção: `categories` vazio remove a categoria.
-- Anúncio existente: `pushSeoToNuvemshop` (GET + PUT parcial só dos campos vazios).
+## Histórico
 
-## Riscos
-
-- O `PUT` sobrescreve SEO editado à mão no painel da Nuvemshop.
-- Mudar `handle` de produto publicado muda a URL e pode quebrar links e posicionamento.
-- Não se sabe se a integração Multiloja do Bling regrava esses campos; testar em 1 produto antes.
-
-Regra implementada (Opção 2 do operador): na criação, enviar tudo; em anúncio existente, substituir só o SEO do modelo automático, preencher vazio, preservar edição manual, nunca alterar `handle`, com backup e rollback. Detalhes em `docs/arquitetura-reversa.md`.
-
-Observação dos dados reais: `seo_title`, `seo_description` e `handle` vêm como objeto por idioma (`{ "pt": … }`), não como string do exemplo da documentação.
+Em 14 e 15/12/2026 foi testado o envio de SEO a anúncios já existentes (preview, modo seguro com detecção do modelo automático "| JHSHOPPING", backup e rollback). Por decisão do operador, esse fluxo foi removido: só um anúncio chegou a ser alterado (`MLB1600959324`) e o SEO anterior dele foi restaurado. A tabela `seo_overwrite_log` guarda esse registro.

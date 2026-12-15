@@ -439,7 +439,10 @@ describe('P2 — fila de publicação', () => {
     const productId = product.rows[0]!.id;
     await query(
       `UPDATE master_products
-       SET hub_category_id = $2, ncm_status = 'valid', ncm_fiscal_risk = false
+       SET hub_category_id = $2, ncm_status = 'valid', ncm_fiscal_risk = false,
+           keywords = '{produto casa,utilidade}',
+           meta_description = 'Produto Nuvemshop para casa com acabamento premium. Compre já com entrega rápida e garantia!',
+           seo_slug = 'produto-nuvemshop-casa'
        WHERE id = $1`,
       [productId, categoryId]
     );
@@ -580,6 +583,13 @@ describe('P2 — fila de publicação', () => {
       const sent = JSON.parse(posts[2]!) as { name: { pt: string }; variants: Array<{ price: string; stock: number; sku: string }> };
       expect(sent.name.pt).toBe('Produto Nuvemshop');
       expect(sent.variants[0]).toMatchObject({ price: '49.90', stock: 7, sku: 'NS-NOVO' });
+      // SEO aprovado no HUB sai SOMENTE aqui, na publicação (POST /products): os 4 campos.
+      expect(sent).toMatchObject({
+        seo_title: { pt: 'Produto Nuvemshop' },
+        seo_description: { pt: 'Produto Nuvemshop para casa com acabamento premium. Compre já com entrega rápida e garantia!' },
+        tags: 'produto casa, utilidade',
+        handle: { pt: 'produto-nuvemshop-casa' },
+      });
       const stored = await query<{ status: string; payload_json: { price: number } | string }>(
         `SELECT status, payload_json FROM publish_queue WHERE id = $1`,
         [createdId]

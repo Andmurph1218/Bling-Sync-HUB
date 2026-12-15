@@ -1,7 +1,6 @@
 import { lookupChannelAttributeSpecs } from '../../catalog/channel-attributes.js';
 import { receiveCatalogWebhook, refuseStock } from '../strategy/catalog-mode.js';
 import {
-  HubSeoInput,
   IncomingWebhook,
   ListingBatchReader,
   ListingDraft,
@@ -10,9 +9,6 @@ import {
   MarketplaceListing,
   MasterProduct,
   RemoteListing,
-  SeoFieldChange,
-  SeoPushOptions,
-  SeoPushResult,
   StockUpdate,
   StockUpdateResult,
   WebhookReceipt,
@@ -20,7 +16,6 @@ import {
 import { buildNuvemshopDraft } from './nuvemshop-draft.js';
 import { createNuvemshopBatchReader, fetchNuvemshopListing } from './nuvemshop-listing.js';
 import { createNuvemshopListing } from './nuvemshop-publish.js';
-import { buildChannelSeo, pushSeoToNuvemshop, restoreSeoOnNuvemshop } from './nuvemshop-seo.js';
 
 export class NuvemshopMarketplaceConnector implements MarketplaceConnector {
   readonly id = 'nuvemshop';
@@ -56,16 +51,5 @@ export class NuvemshopMarketplaceConnector implements MarketplaceConnector {
 
   async createBatchReader(): Promise<ListingBatchReader | null> {
     return createNuvemshopBatchReader();
-  }
-
-  /** Modo seguro: substitui SEO do modelo automático, preenche vazio, preserva edição manual; handle nunca. */
-  async pushSeo(listingId: string, hubSeo: HubSeoInput, options?: SeoPushOptions): Promise<SeoPushResult> {
-    const seo = buildChannelSeo(hubSeo);
-    if (!seo) return { status: 'skipped', classification: 'skip', sent: [], kept: [], reason: 'Produto sem SEO no HUB.' };
-    return pushSeoToNuvemshop(listingId, seo, options);
-  }
-
-  async restoreSeo(listingId: string, changes: SeoFieldChange[]): Promise<{ restored: string[]; conflicts: string[] }> {
-    return restoreSeoOnNuvemshop(listingId, changes);
   }
 }

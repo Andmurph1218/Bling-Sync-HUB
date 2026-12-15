@@ -210,6 +210,8 @@ async function addApprovalJobs(jobs: AiApprovalJob[]): Promise<void> {
 /**
  * Ao subir o worker: reenfileira itens ainda 'queued' de lotes 'running'
  * (restart no meio do lote ou job perdido). Idempotente pelo jobId do lote.
+ * Lotes históricos do push de SEO (removido; tabs seo_nuvemshop/seo_rollback)
+ * ficam de fora para nunca serem tratados como aprovação.
  */
 export async function requeueOrphanApprovalItems(): Promise<number> {
   const rows = await query<{ batch_id: string; suggestion_id: string; created_by: string | null; tab: string | null }>(
