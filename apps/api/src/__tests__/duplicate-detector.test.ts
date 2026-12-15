@@ -135,4 +135,123 @@ describe('detector de duplicidade', () => {
     const open = await request(app).get('/api/duplicates').set('Cookie', cookie);
     expect(open.body.items.some((item: { id: string }) => item.id === erpAlert.id || item.id === marketplace.id)).toBe(false);
   });
+
+  describe('memória de veredito (DEDUP_VERDICT_TTL_DAYS = 30)', () => {
+    const noListings = async () => [];
+    const DAY = 24 * 60 * 60 * 1000;
+
+    /** Par de produtos com o mesmo EAN: o detector cria 1 alerta erp_ean em cada lado. */
+    async function eanPair(tag: string, ean: string): Promise<[string, string]> {
+      const ids: string[] = [];
+      for (const side of ['1', '2']) {
+        const created = await query<{ id: string }>(
+          `INSERT INTO master_products (erp_id, erp_sku, name, bling_tipo, product_format, ncm_status, ncm_fiscal_risk)
+           VALUES ($1, $2, 'Par de teste', 'P', 'S', 'valid', false) RETURNING id::text AS id`,
+          [`v-${tag}-${side}`, `SKU-${tag}-${side}`]
+        );
+        await query(
+          `INSERT INTO product_variants (master_product_id, erp_sku, is_default, price, stock, ean, ean_status)
+           VALUES ($1, $2, true, 10, 1, $3, 'valid')`,
+          [created.rows[0]!.id, `SKU-${tag}-${side}`, ean]
+        );
+        ids.push(created.rows[0]!.id);
+      }
+      return [ids[0]!, ids[1]!];
+    }
+
+    /** Fecha o par como o operador faria após o veredito da IA, com data configurável. */
+    async function closeWithVerdict(tag: string, verdict: 'different' | 'same_product', daysAgo: number): Promise<void> {
+      await query(
+        `UPDATE duplicate_alerts SET status = 'resolved', ai_verdict = $1, ai_justification = 'veredito do teste', resolved_at = $2
+         WHERE status = 'open' AND conflict_type = 'erp_ean'
+           AND product_id IN (SELECT id FROM master_products WHERE erp_id IN ($3, $4))`,
+        [verdict, new Date(Date.now() - daysAgo * DAY).toISOString(), `v-${tag}-1`, `v-${tag}-2`]
+      );
+    }
+
+    async function count(tag: string, status: string): Promise<number> {
+      const rows = await query<{ c: number }>(
+        `SELECT count(*)::int AS c FROM master_products mp JOIN duplicate_alerts a ON a.product_id = mp.id
+         WHERE mp.erp_id IN ($1, $2) AND a.conflict_type = 'erp_ean' AND a.status = $3`,
+        [`v-${tag}-1`, `v-${tag}-2`, status]
+      );
+      return rows.rows[0]?.c ?? 0;
+    }
+
+    it('2 scans seguidos: o segundo não reabre o par fechado com veredito', async () => {
+      await eanPair('vd', '7899990000011');
+      await detectDuplicates(noListings);
+      expect(await count('vd', 'open')).toBe(2);
+      await closeWithVerdict('vd', 'different', 0);
+
+      const second = await detectDuplicates(noListings);
+      expect(await count('vd', 'open')).toBe(0);
+      expect(second.suppressed).toBeGreaterThanOrEqual(2);
+    });
+
+    it('par com alerta aberto continua aberto (pendência real, sem duplicar)', async () => {
+      await eanPair('op', '7899990000028');
+      await detectDuplicates(noListings);
+      await detectDuplicates(noListings);
+      expect(await count('op', 'open')).toBe(2);
+    });
+
+    it('veredito fechado há mais de 30 dias: TTL expirou e o par volta a abrir', async () => {
+      await eanPair('old', '7899990000035');
+      await detectDuplicates(noListings);
+      await closeWithVerdict('old', 'same_product', 31);
+      await detectDuplicates(noListings);
+      expect(await count('old', 'open')).toBe(2);
+    });
+
+    it('reabertura antiga (aberta sem veredito depois do fechamento) volta ao veredito', async () => {
+      await eanPair('re', '7899990000042');
+      await detectDuplicates(noListings);
+      await closeWithVerdict('re', 'different', 2);
+      // O detector antigo recriava o par como 'open' sem veredito.
+      await query(
+        `INSERT INTO duplicate_alerts (product_id, conflict_type, external_id, status)
+         SELECT a.product_id, a.conflict_type, a.external_id, 'open'
+         FROM master_products mp JOIN duplicate_alerts a ON a.product_id = mp.id
+         WHERE mp.erp_id IN ('v-re-1', 'v-re-2') AND a.conflict_type = 'erp_ean'`
+      );
+      expect(await count('re', 'open')).toBe(2);
+      const scan = await detectDuplicates(noListings);
+      expect(scan.reopeningsClosed).toBe(2);
+      expect(await count('re', 'open')).toBe(0);
+      const verdicts = await query<{ ai_verdict: string }>(
+        `SELECT a.ai_verdict FROM master_products mp JOIN duplicate_alerts a ON a.product_id = mp.id
+         WHERE mp.erp_id IN ('v-re-1', 'v-re-2') AND a.conflict_type = 'erp_ean'`
+      );
+      expect(verdicts.rows.every((row) => row.ai_verdict === 'different')).toBe(true);
+    });
+
+    it('POST /api/admin/duplicates/scan?force=true reabre mesmo dentro do TTL (só admin)', async () => {
+      await eanPair('fc', '7899990000059');
+      await detectDuplicates(noListings);
+      await closeWithVerdict('fc', 'different', 0);
+
+      expect((await request(app).post('/api/admin/duplicates/scan?force=true').set('Cookie', cookie)).status).toBe(403);
+
+      await createUser({
+        email: 'admin.dup@blingsync.local',
+        name: 'Admin Duplicidade',
+        password: 'SenhaPessoal!2026',
+        roles: ['admin'],
+        mustChangePassword: false,
+      });
+      const login = await request(app).post('/auth/login').send({ email: 'admin.dup@blingsync.local', password: 'SenhaPessoal!2026' });
+      const adminCookie = (Array.isArray(login.headers['set-cookie']) ? login.headers['set-cookie'][0] : login.headers['set-cookie']) ?? '';
+
+      const normal = await request(app).post('/api/admin/duplicates/scan').set('Cookie', adminCookie);
+      expect(normal.status).toBe(200);
+      expect(normal.body.force).toBe(false);
+      expect(await count('fc', 'open')).toBe(0);
+
+      const forced = await request(app).post('/api/admin/duplicates/scan?force=true').set('Cookie', adminCookie);
+      expect(forced.status).toBe(200);
+      expect(forced.body.force).toBe(true);
+      expect(await count('fc', 'open')).toBe(2);
+    });
+  });
 });

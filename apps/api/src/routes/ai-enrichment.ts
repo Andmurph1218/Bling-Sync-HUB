@@ -7,6 +7,7 @@ import { query, withTransaction } from '../db/pool.js';
 import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch, getAiQueue } from '../queues/ai-enrichment-worker.js';
 import { enqueueApprovalBatch, enqueueResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
 import { approveSuggestion, brokenFormatReason, EMPTY_COMPOSITION_MESSAGE } from '../services/ai-approval.service.js';
+import { runDuplicateScan } from '../services/duplicate-detector.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
 
 export const aiEnrichmentRouter = Router();
@@ -294,6 +295,25 @@ aiEnrichmentRouter.post('/api/admin/ai/suggestions/:id/approve', admin, async (r
 // ---------------------------------------------------------------------------
 // Saneamento: varreduras de duplicidade/fragilidade e arquivamento local.
 // ---------------------------------------------------------------------------
+
+/**
+ * Scan de duplicidade sob demanda (o mesmo que roda a cada 6h). Pares fechados
+ * com veredito dentro de DEDUP_VERDICT_TTL_DAYS não são reabertos;
+ * `?force=true` ignora essa memória e reprocessa tudo.
+ */
+aiEnrichmentRouter.post('/api/admin/duplicates/scan', admin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const force = String(req.query.force ?? '').toLowerCase() === 'true';
+    const result = await runDuplicateScan({ force });
+    if (!result) {
+      res.status(409).json({ error: 'scan_running', message: 'Outro scan de duplicidade já está em andamento.' });
+      return;
+    }
+    res.json({ force, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
 
 aiEnrichmentRouter.post('/api/admin/ai/dedup-scan', admin, async (_req: Request, res: Response, next: NextFunction) => {
   try {

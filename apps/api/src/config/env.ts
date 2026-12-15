@@ -48,6 +48,8 @@ const envSchema = z.object({
   GEMINI_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
   AI_BATCH_SIZE: z.coerce.number().int().positive().max(10000).default(200),
   AUTO_ENRICH_CRON: z.string().min(9).default('0 3,12 * * *'),
+  /** Dias em que um par de duplicidade fechado com veredito não é reaberto pelo detector. */
+  DEDUP_VERDICT_TTL_DAYS: z.coerce.number().int().min(0).max(3650).default(30),
   AUTO_ENRICH_DAILY: z
     .string()
     .optional()

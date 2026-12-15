@@ -243,6 +243,14 @@ export const AUTO_ENRICH_SCHEDULER_ID = 'auto-enrich-daily';
  */
 export async function startAutoEnrichScheduler(): Promise<void> {
   if (!env.AUTO_ENRICH_DAILY) return;
+  // Trocar AUTO_ENRICH_CRON cria um repeatable novo e deixa o antigo vivo no Redis
+  // (foi assim que "0 3 * * *" seguiu ao lado de "0 3,12 * * *"). Só o cron atual fica.
+  for (const job of await getAiQueue().getRepeatableJobs()) {
+    if (job.name === 'auto-enrich' && job.pattern !== env.AUTO_ENRICH_CRON) {
+      await getAiQueue().removeRepeatableByKey(job.key);
+      logger.info('Agendamento antigo de enriquecimento removido', { cron: job.pattern });
+    }
+  }
   await getAiQueue().add(
     'auto-enrich',
     {},
