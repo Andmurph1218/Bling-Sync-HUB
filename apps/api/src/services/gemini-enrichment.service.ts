@@ -45,6 +45,15 @@ export class GoogleGenAITextClient implements GeminiTextClient {
   }
 }
 
+export const GEMINI_CREDIT_EXHAUSTED_MESSAGE =
+  'Gemini 402: crédito esgotado. Verifique o AI Studio do projeto da chave GEMINI_API_KEY.';
+
+/** 402 / RESOURCE_EXHAUSTED de pré-pagamento: nenhuma chamada passa até recarregar o crédito. */
+export function isGeminiCreditExhausted(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return /"code"\s*:\s*402\b|prepayment credits are depleted/i.test(text);
+}
+
 export function geminiNotConfiguredMessage(): string {
   return 'GEMINI_API_KEY não configurada. Defina a chave no ambiente para usar o enriquecimento por IA.';
 }

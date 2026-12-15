@@ -4,7 +4,11 @@ import { env } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
 import { processFragileJob, selectFragileCandidates } from '../services/fragile-catalog.service.js';
-import { GeminiEnrichmentService } from '../services/gemini-enrichment.service.js';
+import {
+  GEMINI_CREDIT_EXHAUSTED_MESSAGE,
+  GeminiEnrichmentService,
+  isGeminiCreditExhausted,
+} from '../services/gemini-enrichment.service.js';
 import { deriveShortDescription } from '../services/short-description.js';
 import { recordDeadLetter } from './dead-letters.js';
 
@@ -260,6 +264,34 @@ export async function startAutoEnrichScheduler(): Promise<void> {
   logger.info('Enriquecimento diário agendado', { cron: env.AUTO_ENRICH_CRON, batch: env.AI_BATCH_SIZE });
 }
 
+const CREDIT_LOG_INTERVAL_MS = 60_000;
+let lastCreditLogAt = 0;
+let creditFailuresSinceLog = 0;
+
+/**
+ * Log claro do 402 (crédito do Gemini esgotado), no máximo 1 por minuto com a
+ * contagem de produtos afetados no intervalo — em vez de milhares de linhas
+ * genéricas "ia etapa falhou".
+ */
+export function reportGeminiCreditExhausted(productId: string, step: string, now = Date.now()): boolean {
+  creditFailuresSinceLog += 1;
+  if (now - lastCreditLogAt < CREDIT_LOG_INTERVAL_MS) return false;
+  logger.error(GEMINI_CREDIT_EXHAUSTED_MESSAGE, {
+    productsAffected: creditFailuresSinceLog,
+    lastProductId: productId,
+    step,
+    model: env.GEMINI_MODEL,
+  });
+  lastCreditLogAt = now;
+  creditFailuresSinceLog = 0;
+  return true;
+}
+
+export function resetGeminiCreditLogForTests(): void {
+  lastCreditLogAt = 0;
+  creditFailuresSinceLog = 0;
+}
+
 /**
  * Gera as sugestões de UM produto e grava em ai_enrichment_suggestions como 'pending'.
  * Não escreve no Bling nem no cadastro — a aprovação é decisão do operador.
@@ -320,10 +352,18 @@ export async function processAiEnrichmentJob(
   let suggestedDescription: string | null = null;
 
   // Cada etapa é isolada: uma falha no Gemini não pode derrubar as outras.
+  // Crédito esgotado (402) é diferente: as próximas etapas falhariam igual, então o job para de chamar.
+  let creditExhausted = false;
   const tryStep = async <T>(step: string, fn: () => Promise<T>): Promise<T | null> => {
+    if (creditExhausted) return null;
     try {
       return await fn();
     } catch (error) {
+      if (isGeminiCreditExhausted(error)) {
+        creditExhausted = true;
+        reportGeminiCreditExhausted(productId, step);
+        return null;
+      }
       logger.warn('ia etapa falhou; seguindo para as demais', {
         productId,
         step,

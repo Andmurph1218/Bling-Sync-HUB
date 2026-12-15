@@ -38,7 +38,8 @@ function clip(text: string, max: number): string {
 export function deriveShortDescription(html: string | null | undefined, productName?: string | null): string | null {
   const source = html?.trim() ?? '';
   const name = productName?.replace(/\s+/g, ' ').trim() ?? '';
-  if (!source) return name.length >= SHORT_DESCRIPTION_MIN ? clip(name, SHORT_DESCRIPTION_MAX) : null;
+  // Sem descrição rica não há curta: só o nome na descricaoCurta não descreve o produto.
+  if (!source) return null;
 
   const firstParagraph = source.match(/<p[^>]*>([\s\S]*?)<\/p>/i)?.[1];
   let text = toText(firstParagraph ?? source);

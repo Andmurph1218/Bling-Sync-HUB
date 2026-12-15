@@ -25,9 +25,9 @@ describe('deriveShortDescription — descricaoCurta em texto puro', () => {
     expect(short).not.toContain('<');
   });
 
-  it('texto curto demais recebe o nome; sem descrição usa o nome se tiver tamanho mínimo', () => {
+  it('texto curto demais recebe o nome; sem descrição rica não há curta (nunca só o nome)', () => {
     expect(deriveShortDescription('<p>Ok</p>', 'Protetor Contra Surtos DPS 150V')).toBe('Protetor Contra Surtos DPS 150V. Ok');
-    expect(deriveShortDescription(null, 'Protetor Contra Surtos DPS 150V')).toBe('Protetor Contra Surtos DPS 150V');
-    expect(deriveShortDescription(null, 'X')).toBeNull();
+    expect(deriveShortDescription(null, 'Protetor Contra Surtos DPS 150V')).toBeNull();
+    expect(deriveShortDescription('   ', 'Protetor Contra Surtos DPS 150V')).toBeNull();
   });
 });

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   BlingErpConnector,
   BlingPostTimeoutError,
@@ -155,8 +155,12 @@ import { setRedis } from '../lib/redis.js';
 import {
   processAiEnrichmentJob,
   selectAiEnrichmentCandidates,
+  reportGeminiCreditExhausted,
+  resetGeminiCreditLogForTests,
   setAiEnrichmentEnqueueForTests,
 } from '../queues/ai-enrichment-worker.js';
+import { logger } from '../lib/logger.js';
+import { GEMINI_CREDIT_EXHAUSTED_MESSAGE, isGeminiCreditExhausted } from '../services/gemini-enrichment.service.js';
 
 const app = createApp();
 
@@ -511,6 +515,35 @@ describe('fila e rotas de enriquecimento por IA', () => {
     // O caminho antigo continua servindo o mesmo arquivo.
     const legacy = await request(app).get('/api/admin/catalog/empty-variation-parents.csv').set('Cookie', cookies.get('operator')!);
     expect(legacy.text).toBe(csv.text);
+  });
+
+  it('Gemini 402 (crédito esgotado): o job para de chamar e o log claro sai no máximo 1 vez por minuto', async () => {
+    const credit = new Error('{"error":{"code":402,"message":"Your prepayment credits are depleted.","status":"RESOURCE_EXHAUSTED"}}');
+    expect(isGeminiCreditExhausted(credit)).toBe(true);
+    expect(isGeminiCreditExhausted(new Error('{"error":{"code":429}}'))).toBe(false);
+
+    const calls: string[] = [];
+    const broke = Object.fromEntries(
+      ['suggestNcm', 'generateRichDescription', 'generateSeoMetadata', 'standardizeProductName', 'suggestMissingAttributes']
+        .map((name) => [name, async () => { calls.push(name); throw credit; }])
+    );
+    const productId = await insertProduct({ erpId: '960', sku: 'G402-1', name: 'Sem crédito' });
+    resetGeminiCreditLogForTests();
+    const errorSpy = vi.spyOn(logger, 'error');
+    try {
+      const result = await processAiEnrichmentJob(productId, broke as never);
+      expect(result.suggested).toBe(false);
+      expect(calls).toEqual(['suggestNcm']);
+      expect(errorSpy).toHaveBeenCalledWith(GEMINI_CREDIT_EXHAUSTED_MESSAGE, expect.objectContaining({ step: 'ncm', productsAffected: 1 }));
+
+      // Dentro do mesmo minuto não repete; depois, um log com a contagem do intervalo.
+      const now = Date.now();
+      expect(reportGeminiCreditExhausted('p2', 'name', now + 1_000)).toBe(false);
+      expect(reportGeminiCreditExhausted('p3', 'name', now + 61_000)).toBe(true);
+      expect(errorSpy).toHaveBeenLastCalledWith(GEMINI_CREDIT_EXHAUSTED_MESSAGE, expect.objectContaining({ productsAffected: 2 }));
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   describe('descrição curta (descricaoCurta)', () => {
