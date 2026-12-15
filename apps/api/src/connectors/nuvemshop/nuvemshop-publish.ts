@@ -2,6 +2,7 @@ import { OAuthTokenManager } from '../oauth-token-manager.js';
 import { ChannelPublishError, ListingDraft, ListingResult, MasterProduct } from '../strategy/types.js';
 import { fetchNuvemshopListing, NUVEMSHOP_FETCH_TIMEOUT_MS, NuvemshopListingError, resolveNuvemshopStoreId } from './nuvemshop-listing.js';
 import { nuvemshopFetch } from './nuvemshop-http.js';
+import { nuvemshopSeoCreateFields } from './nuvemshop-seo.js';
 
 export { isRetryablePublishError } from '../strategy/types.js';
 
@@ -79,6 +80,8 @@ export function buildNuvemshopProductBody(draft: ListingDraft): Record<string, u
     ...(draft.categoryIds?.length ? { categories: draft.categoryIds } : {}),
     ...(draft.brand?.trim() ? { brand: draft.brand.trim() } : {}),
     ...(attributes.length > 0 ? { attributes } : {}),
+    // Criação: os 4 campos de SEO, incluindo handle (só aqui — anúncio publicado nunca troca a URL).
+    ...nuvemshopSeoCreateFields(draft.seo),
     variants: variantBodies,
   };
 }

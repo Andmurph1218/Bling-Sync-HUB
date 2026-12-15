@@ -216,7 +216,8 @@ export async function requeueOrphanApprovalItems(): Promise<number> {
     `SELECT i.batch_id::text AS batch_id, i.suggestion_id::text AS suggestion_id, b.created_by::text AS created_by, b.tab
      FROM ai_approval_batch_items i
      JOIN ai_approval_batches b ON b.id = i.batch_id
-     WHERE i.status = 'queued' AND b.status = 'running'`
+     WHERE i.status = 'queued' AND b.status = 'running'
+       AND b.tab IS DISTINCT FROM 'seo_nuvemshop'`
   );
   await addApprovalJobs(rows.rows.map((row) => ({
     batchId: row.batch_id,
@@ -240,7 +241,7 @@ export async function getApprovalBatchStatus(batchId?: string): Promise<{
       ? `SELECT id::text AS id, status, total, processed, succeeded, failed
          FROM ai_approval_batches WHERE id = $1`
       : `SELECT id::text AS id, status, total, processed, succeeded, failed
-         FROM ai_approval_batches ORDER BY created_at DESC LIMIT 1`,
+         FROM ai_approval_batches WHERE tab IS DISTINCT FROM 'seo_nuvemshop' ORDER BY created_at DESC LIMIT 1`,
     batchId ? [batchId] : []
   );
   const row = batch.rows[0];

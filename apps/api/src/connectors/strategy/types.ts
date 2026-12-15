@@ -189,6 +189,18 @@ export interface ListingDraft {
   variants?: ListingDraftVariant[];
   /** URLs públicas na ordem de envio; a capa vem primeiro. */
   images?: string[];
+  /**
+   * SEO aprovado no HUB (camada PIM). Só a Nuvemshop recebe; ausente quando o
+   * produto não tem SEO aprovado (nunca vai `null`). `handle` só na criação.
+   */
+  seo?: ChannelSeo;
+}
+
+export interface ChannelSeo {
+  title?: string;
+  description?: string;
+  tags?: string;
+  handle?: string;
 }
 
 export interface ListingResult {
@@ -282,4 +294,26 @@ export interface MarketplaceConnector {
   buildListingDraft?(productId: string): Promise<ListingDraft | null>;
   /** Índice do catálogo do canal carregado de uma vez para a reconciliação. null = usar leitura individual. */
   createBatchReader?(): Promise<ListingBatchReader | null>;
+  /**
+   * SEO do HUB em anúncio já publicado. Só preenche o que está vazio no canal e
+   * nunca altera a URL (handle). Canal sem campo de SEO não implementa.
+   */
+  pushSeo?(listingId: string, seo: HubSeoInput): Promise<SeoPushResult>;
+}
+
+/** SEO como o HUB guarda (camada PIM): cada canal traduz para os próprios campos. */
+export interface HubSeoInput {
+  name: string | null;
+  meta_description: string | null;
+  keywords: unknown;
+  seo_slug: string | null;
+}
+
+export interface SeoPushResult {
+  status: 'sent' | 'skipped';
+  /** Campos gravados no canal (estavam vazios lá). */
+  sent: string[];
+  /** Campos mantidos porque já estavam preenchidos no canal. */
+  kept: string[];
+  reason?: string;
 }

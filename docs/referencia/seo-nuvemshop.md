@@ -1,6 +1,6 @@
-# Referência: SEO direto na Nuvemshop (não implementado)
+# SEO na Nuvemshop — implementado
 
-Investigação de 14/12/2026, guardada como referência. **Decisão do operador: o SEO não vai para a Nuvemshop.** Use este documento só se essa decisão mudar.
+Investigação de 14/12/2026, **implementada** na mesma data (decisão do operador: o SEO vive no HUB e vai para a Nuvemshop). Comportamento atual em `docs/arquitetura-reversa.md`; código em `connectors/nuvemshop/nuvemshop-seo.ts` e `queues/seo-nuvemshop-worker.ts`.
 
 ## Campos aceitos pelo produto (API 2025-03)
 
@@ -13,7 +13,7 @@ Investigação de 14/12/2026, guardada como referência. **Decisão do operador:
 
 Não existem `meta_description` nem `slug` com esses nomes.
 
-## Mapeamento que seria usado
+## Mapeamento
 
 | HUB | Nuvemshop |
 | --- | --- |
@@ -24,9 +24,9 @@ Não existem `meta_description` nem `slug` com esses nomes.
 
 ## Endpoints
 
-- `POST /products` aceita os quatro campos na criação; bastaria incluí-los em `buildNuvemshopPayload` (`connectors/nuvemshop/nuvemshop-publish.ts`).
+- `POST /products` aceita os quatro campos na criação; `buildNuvemshopProductBody` os inclui.
 - `PUT /products/{id}` altera só os campos enviados. Exceção: `categories` vazio remove a categoria.
-- O HUB não tem hoje atualização de conteúdo de anúncio existente na Nuvemshop: o passo `product` do APE só monta um descritor, e o único PATCH real é o de medidas da variante.
+- Anúncio existente: `pushSeoToNuvemshop` (GET + PUT parcial só dos campos vazios).
 
 ## Riscos
 
@@ -34,4 +34,4 @@ Não existem `meta_description` nem `slug` com esses nomes.
 - Mudar `handle` de produto publicado muda a URL e pode quebrar links e posicionamento.
 - Não se sabe se a integração Multiloja do Bling regrava esses campos; testar em 1 produto antes.
 
-Regra que seria proposta: na criação, enviar tudo; em anúncio existente, preencher `seo_title`/`seo_description`/`tags` só quando vazios (ler antes com GET) e nunca alterar `handle` de produto publicado.
+Regra implementada: na criação, enviar tudo; em anúncio existente, preencher `seo_title`/`seo_description`/`tags` só quando vazios (ler antes com GET) e nunca alterar `handle` de produto publicado.

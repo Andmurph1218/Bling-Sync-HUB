@@ -533,7 +533,7 @@ export function AiApprovalPanel({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-text-muted">
         <p className="flex items-center gap-1.5">
           <Sparkles className="h-3 w-3" aria-hidden="true" />
-          Sugestões geradas por {items[0]?.model || 'IA'}. A aprovação grava no Bling pelo limitador de cota (3 req/s); SEO fica só no HUB.
+          Sugestões geradas por {items[0]?.model || 'IA'}. A aprovação grava no Bling pelo limitador de cota (3 req/s); o SEO fica no HUB e vai para a Nuvemshop.
         </p>
         <button
           type="button"

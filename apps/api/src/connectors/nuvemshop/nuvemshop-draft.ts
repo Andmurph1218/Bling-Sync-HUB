@@ -6,6 +6,7 @@ import { resolveProductCategory } from '../../services/category-resolver.service
 import { mediaRelativePath } from '../../routes/media.js';
 import { ListingDraft, ListingDraftAttribute } from '../strategy/types.js';
 import { toNuvemshopHtml } from './nuvemshop-html.js';
+import { buildChannelSeo } from './nuvemshop-seo.js';
 import { NUVEMSHOP_MAX_AXES, NUVEMSHOP_MAX_IMAGES } from './nuvemshop-publish.js';
 
 const BRAND_ATTRIBUTE_IDS = new Set(['BRAND', 'BRAND_ID', 'MARCA']);
@@ -32,8 +33,12 @@ export async function buildNuvemshopDraft(productId: string): Promise<ListingDra
     description: string | null;
     short_description: string | null;
     hub_category_id: string | null;
+    keywords: unknown;
+    meta_description: string | null;
+    seo_slug: string | null;
   }>(
-    `SELECT id, erp_sku, name, brand, description, short_description, hub_category_id
+    `SELECT id, erp_sku, name, brand, description, short_description, hub_category_id,
+            keywords, meta_description, seo_slug
      FROM master_products
      WHERE id = $1 AND catalog_status = 'active'`,
     [productId]
@@ -191,6 +196,9 @@ export async function buildNuvemshopDraft(productId: string): Promise<ListingDra
     )
     .filter((url): url is string => Boolean(url));
 
+  // SEO aprovado no HUB; sem SEO, o draft omite os campos (nunca `null`).
+  const seo = buildChannelSeo(product);
+
   const draftVariants = variants.map((variant) => ({
     sku: variant.erp_sku.trim(),
     price: variant.price === null ? 0 : Number(variant.price),
@@ -212,5 +220,6 @@ export async function buildNuvemshopDraft(productId: string): Promise<ListingDra
     categoryIds: [categoryId],
     variants: draftVariants,
     images,
+    ...(seo ? { seo } : {}),
   };
 }

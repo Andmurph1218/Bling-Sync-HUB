@@ -46,6 +46,7 @@ import * as m044 from './migrations/1729080000044_ai-suggestion-fields.js';
 import * as m045 from './migrations/1729080000045_ai-approval-batches.js';
 import * as m046 from './migrations/1729080000046_ai-suggestion-bling-sync.js';
 import * as m047 from './migrations/1729080000047_ai-resend-rejected-local.js';
+import * as m048 from './migrations/1729080000048_seo-push-batches.js';
 
 export interface MigrationStep {
   id: number;
@@ -102,6 +103,7 @@ export const ALL_MIGRATIONS: MigrationStep[] = [
   { id: 45, name: '1729080000045_ai-approval-batches', upSql: m045.UP_SQL, downSql: m045.DOWN_SQL },
   { id: 46, name: '1729080000046_ai-suggestion-bling-sync', upSql: m046.UP_SQL, downSql: m046.DOWN_SQL },
   { id: 47, name: '1729080000047_ai-resend-rejected-local', upSql: m047.UP_SQL, downSql: m047.DOWN_SQL },
+  { id: 48, name: '1729080000048_seo-push-batches', upSql: m048.UP_SQL, downSql: m048.DOWN_SQL },
 ];
 
 /**

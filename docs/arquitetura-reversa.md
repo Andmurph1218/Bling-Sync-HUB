@@ -18,15 +18,17 @@ O PATCH nunca envia `variacoes`, `preco` nem `estoque`. Cadastro com formato que
 
 ## SEO
 
-**Destino definido pelo operador: Bling Loja Virtual.** O HUB não envia SEO a marketplaces (Nuvemshop, Mercado Livre) diretamente.
+**SEO vive no HUB (PIM). Vai para a Nuvemshop no publish (criação) e em update de campos vazios (anúncio existente). Bling não recebe SEO (API não tem). Mercado Livre não tem campo de SEO. `handle` nunca é alterado em anúncio publicado.**
 
-**Estado em 14/12/2026: a API v3 não expõe o SEO da Bling Loja Virtual.**
+| HUB (`master_products`) | Nuvemshop (API 2025-03) | Quando |
+| --- | --- | --- |
+| nome padronizado, cortado em 70 caracteres | `seo_title` | criação; em anúncio existente só se vazio lá |
+| `meta_description` (máx. 320) | `seo_description` | criação; em anúncio existente só se vazio lá |
+| `keywords` juntadas com `", "` | `tags` | criação; em anúncio existente só se vazio lá |
+| `seo_slug` | `handle.pt` | **só na criação** |
 
-- O OpenAPI não tem nenhuma ocorrência de `seo`, `meta`, `slug`, `tituloSeo`, `metaTags` ou palavras-chave, em nenhum endpoint nem schema.
-- `/produtos/lojas` (vínculo produto × loja) aceita só `codigo`, `preco`, `precoPromocional`, `produto.id`, `loja.id`, `fornecedorLoja`, `marcaLoja` e `categoriasProdutos`. A leitura real devolve as mesmas chaves.
-- No Bling, o SEO do produto da Loja Virtual (Meta título, Meta descrição, Meta palavras-chave; a URL é gerada automaticamente) é editado pela interface em Vendas > Loja Virtual > Produtos, segundo a ajuda oficial (artigo 42080372040727).
-- `GET /canais-venda` desta conta lista Mercado Livre (3), Nuvemshop, Mercado Shops, Amazon, Shopee e Loja Física. **Não há canal Bling Loja Virtual cadastrado.**
+- Criação: `buildNuvemshopDraft` monta `draft.seo` e `buildNuvemshopProductBody` envia os 4 campos no `POST /products`. Sem SEO aprovado no HUB, os campos são omitidos (nunca `null`).
+- Anúncio existente: `pushSeoToNuvemshop` faz `GET /products/{id}`, envia no `PUT` parcial só os campos vazios na Nuvemshop e mantém o que o operador preencheu. Sem campo vazio, não há `PUT` (item `skipped`). Rodar de novo não muda nada.
+- Em massa: `POST /api/admin/ai/resend-seo-nuvemshop` (admin, exige `productIds` ou `limit`) enfileira na `seo-nuvemshop-queue` (1 job/s, pela fila serializada da Nuvemshop). Progresso em `GET /api/admin/ai/seo-push-status` com `total`, `processed`, `sent`, `skipped`, `failed`.
 
-Até a API expor esses campos e a Loja Virtual existir na conta, tags, meta description e slug ficam só no HUB (`master_products.keywords`, `meta_description`, `seo_slug`). Nenhum código envia SEO ao Bling nem aos canais.
-
-A investigação de SEO direto na Nuvemshop está em `docs/referencia/seo-nuvemshop.md`, só como referência.
+Por que não o Bling: o OpenAPI v3 não tem nenhum campo de SEO (`seo`, `meta`, `slug`, `tituloSeo`, `metaTags`, palavras-chave) em nenhum endpoint, nem em `/produtos/lojas`; o SEO da Bling Loja Virtual só é editável pela interface, e esta conta não tem esse canal (`GET /canais-venda`, 14/12/2026).

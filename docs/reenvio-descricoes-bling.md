@@ -7,7 +7,7 @@ Até o commit que introduziu a migration 46, a aprovação de sugestões de IA e
 ## O que mudou
 
 - A descrição vai em `descricaoComplementar`, o mesmo campo que o sync lê (`connectors/bling/mappers.ts`).
-- SEO (tags, meta description, slug) não é enviado: o Bling v3 não tem SEO por produto, nem em `/produtos`, nem em `/produtos/lojas`, nem em `/anuncios`. O SEO fica no HUB e só pode ir aos canais (ex.: Nuvemshop).
+- SEO (tags, meta description, slug) não é enviado: o Bling v3 não tem SEO por produto, nem em `/produtos`, nem em `/produtos/lojas`, nem em `/anuncios`. O SEO fica no HUB e vai para a Nuvemshop (ver `docs/arquitetura-reversa.md`).
 - O PATCH nunca envia `variacoes`, `preco` nem `estoque`.
 - Cadastro com formato quebrado é recusado localmente (422), sem gastar cota: pai `V` sem variações (o Bling recusaria com "Obrigatório informar as variações do produto") e `E` sem componentes ("Obrigatório informar ao menos um componente"). A lista para correção no Bling sai em `GET /api/admin/catalog/broken-format-products.csv` (link na tela de Aprovação IA; o caminho antigo `empty-variation-parents.csv` continua funcionando), com as colunas `formato` e `motivo`. O HUB não altera `formato`.
 

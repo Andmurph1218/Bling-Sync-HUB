@@ -6,6 +6,7 @@ import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
 import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch, getAiQueue } from '../queues/ai-enrichment-worker.js';
 import { enqueueApprovalBatch, enqueueResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
+import { enqueueSeoPushBatch, getSeoPushStatus } from '../queues/seo-nuvemshop-worker.js';
 import { approveSuggestion, brokenFormatReason, EMPTY_COMPOSITION_MESSAGE } from '../services/ai-approval.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
 
@@ -188,6 +189,47 @@ aiEnrichmentRouter.post('/api/admin/ai/resend-descriptions', admin, async (req: 
     }
     const result = await enqueueResendBatch(body.data, req.user?.id ?? null);
     res.status(202).json({ accepted: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * SEO aprovado no HUB → anúncios já vinculados na Nuvemshop (fila
+ * seo-nuvemshop-queue). Só preenche campo vazio lá; nunca altera handle.
+ * Nada vai ao Bling nem ao Mercado Livre. `productIds` restringe a poucos
+ * produtos (validação); sem eles, exige `limit`. Responde 202.
+ */
+aiEnrichmentRouter.post('/api/admin/ai/resend-seo-nuvemshop', admin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = z.object({
+      productIds: z.array(z.string().uuid()).min(1).max(50_000).optional(),
+      limit: z.number().int().min(1).max(50_000).optional(),
+    }).safeParse(req.body ?? {});
+    if (!body.success) {
+      res.status(400).json({ error: 'invalid_payload', message: 'Envie productIds (uuid) ou um limit entre 1 e 50.000.' });
+      return;
+    }
+    if (!body.data.productIds && !body.data.limit) {
+      res.status(400).json({ error: 'limit_required', message: 'Informe productIds ou limit — o envio em massa exige um teto explícito.' });
+      return;
+    }
+    const result = await enqueueSeoPushBatch(body.data, req.user?.id ?? null);
+    res.status(202).json({ accepted: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** Progresso do envio de SEO: { total, processed, sent, skipped, failed }. */
+aiEnrichmentRouter.get('/api/admin/ai/seo-push-status', reader, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const status = await getSeoPushStatus(req.query.batchId ? String(req.query.batchId) : undefined);
+    if (!status) {
+      res.status(404).json({ error: 'not_found', message: 'Nenhum envio de SEO encontrado.' });
+      return;
+    }
+    res.json(status);
   } catch (error) {
     next(error);
   }

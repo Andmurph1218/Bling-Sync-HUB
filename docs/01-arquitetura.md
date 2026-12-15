@@ -356,7 +356,7 @@ A primeira fonte válida pelo CQS vence. Fonte grade F ou score menor que 15 é 
 
 | Campo | Ordem |
 |---|---|
-| Nome do Bling | Não é sobrescrito. Título de SEO do Mercado Livre não entra no cadastro, porque o nome pode ir para a descrição do item da NF-e. Confirmar com o contador antes de qualquer exceção |
+| Nome do Bling | Não é sobrescrito. Título do anúncio do Mercado Livre não entra no cadastro, porque o nome pode ir para a descrição do item da NF-e. Confirmar com o contador antes de qualquer exceção |
 | Descrição do Bling | Não é sobrescrita por texto de anúncio |
 | Título e descrição do canal | `channel_content_overrides`, por plataforma. Não gravam em `master_products` |
 | Marca | Maior grade. Empate fica no Bling e vira SUGGEST |

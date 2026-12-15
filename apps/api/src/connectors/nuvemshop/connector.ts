@@ -1,6 +1,7 @@
 import { lookupChannelAttributeSpecs } from '../../catalog/channel-attributes.js';
 import { receiveCatalogWebhook, refuseStock } from '../strategy/catalog-mode.js';
 import {
+  HubSeoInput,
   IncomingWebhook,
   ListingBatchReader,
   ListingDraft,
@@ -9,6 +10,7 @@ import {
   MarketplaceListing,
   MasterProduct,
   RemoteListing,
+  SeoPushResult,
   StockUpdate,
   StockUpdateResult,
   WebhookReceipt,
@@ -16,6 +18,7 @@ import {
 import { buildNuvemshopDraft } from './nuvemshop-draft.js';
 import { createNuvemshopBatchReader, fetchNuvemshopListing } from './nuvemshop-listing.js';
 import { createNuvemshopListing } from './nuvemshop-publish.js';
+import { buildChannelSeo, pushSeoToNuvemshop } from './nuvemshop-seo.js';
 
 export class NuvemshopMarketplaceConnector implements MarketplaceConnector {
   readonly id = 'nuvemshop';
@@ -51,5 +54,12 @@ export class NuvemshopMarketplaceConnector implements MarketplaceConnector {
 
   async createBatchReader(): Promise<ListingBatchReader | null> {
     return createNuvemshopBatchReader();
+  }
+
+  /** seo_title/seo_description/tags só se vazios na Nuvemshop; handle nunca (anúncio publicado). */
+  async pushSeo(listingId: string, hubSeo: HubSeoInput): Promise<SeoPushResult> {
+    const seo = buildChannelSeo(hubSeo);
+    if (!seo) return { status: 'skipped', sent: [], kept: [], reason: 'Produto sem SEO no HUB.' };
+    return pushSeoToNuvemshop(listingId, seo);
   }
 }

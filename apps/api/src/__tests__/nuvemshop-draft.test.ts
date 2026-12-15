@@ -3,6 +3,7 @@ import { newDb, DataType } from 'pg-mem';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { checklistForChannel } from '../catalog/publish-preview.js';
 import { buildNuvemshopDraft } from '../connectors/nuvemshop/nuvemshop-draft.js';
+import { buildNuvemshopProductBody } from '../connectors/nuvemshop/nuvemshop-publish.js';
 import { DbPoolLike, query, setPool } from '../db/pool.js';
 import { runAllMigrationsUp } from '../db/migrator.js';
 import { setRedis } from '../lib/redis.js';
@@ -145,6 +146,43 @@ describe('buildNuvemshopDraft', () => {
       `https://hub.test/api/media/${'a'.repeat(64)}.jpg`,
       'https://bling.test/secundaria.jpg',
     ]);
+  });
+
+  it('SEO aprovado no HUB entra no draft e no POST de criação com os 4 campos (handle incluso)', async () => {
+    const productId = await createVariableProduct('NS-SEO-ON');
+    await query(
+      `UPDATE master_products
+       SET name = 'Camiseta Dry Fit Masculina Manga Curta Proteção UV50 Tecido Respirável Azul Marinho',
+           keywords = '{camiseta dry fit,proteção uv,camiseta masculina}',
+           meta_description = 'Camiseta Dry Fit com proteção UV50, tecido leve e respirável para treinos e dia a dia. Compre já com entrega rápida!',
+           seo_slug = 'camiseta-dry-fit-masculina-uv50'
+       WHERE id = $1`,
+      [productId]
+    );
+    const draft = await buildNuvemshopDraft(productId);
+    expect(draft!.seo).toEqual({
+      // Corta no último espaço antes de 70 caracteres, sem palavra pela metade.
+      title: 'Camiseta Dry Fit Masculina Manga Curta Proteção UV50 Tecido',
+      description: 'Camiseta Dry Fit com proteção UV50, tecido leve e respirável para treinos e dia a dia. Compre já com entrega rápida!',
+      tags: 'camiseta dry fit, proteção uv, camiseta masculina',
+      handle: 'camiseta-dry-fit-masculina-uv50',
+    });
+    expect(draft!.seo!.title!.length).toBeLessThanOrEqual(70);
+    const body = buildNuvemshopProductBody(draft!);
+    expect(body).toMatchObject({
+      seo_title: draft!.seo!.title,
+      seo_description: draft!.seo!.description,
+      tags: 'camiseta dry fit, proteção uv, camiseta masculina',
+      handle: { pt: 'camiseta-dry-fit-masculina-uv50' },
+    });
+  });
+
+  it('produto sem SEO aprovado: draft e POST omitem os campos (nada de null)', async () => {
+    const productId = await createVariableProduct('NS-SEO-OFF');
+    const draft = await buildNuvemshopDraft(productId);
+    expect(draft).not.toHaveProperty('seo');
+    const body = buildNuvemshopProductBody(draft!);
+    for (const field of ['seo_title', 'seo_description', 'tags', 'handle']) expect(body).not.toHaveProperty(field);
   });
 
   it('usa o override de descrição da Nuvemshop com prioridade sobre o master', async () => {
