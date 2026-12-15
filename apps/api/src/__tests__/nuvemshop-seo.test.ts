@@ -99,7 +99,14 @@ describe('SEO na Nuvemshop — modo seguro, preview, backup e rollback', () => {
       const listing = url.split('/products/')[1]?.split(/[/?]/)[0] ?? '';
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
       calls.push({ method, listing, body });
-      if (method === 'PUT') remote.set(listing, { ...remote.get(listing), ...body });
+      if (method === 'PUT') {
+        // Como a Nuvemshop real: tags gravadas voltam em ordem alfabética.
+        const stored = { ...body };
+        if (typeof stored.tags === 'string') {
+          stored.tags = stored.tags.split(',').map((tag) => tag.trim()).filter(Boolean).sort().join(', ');
+        }
+        remote.set(listing, { ...remote.get(listing), ...stored });
+      }
       return new Response(JSON.stringify(remote.get(listing) ?? {}), {
         status: remote.has(listing) ? 200 : 404,
         headers: { 'content-type': 'application/json', 'x-rate-limit-remaining': '20' },

@@ -147,6 +147,17 @@ function channelValue(field: SeoField, text: string): unknown {
   return field === 'tags' ? text : { pt: text };
 }
 
+/**
+ * Mesmo valor no canal? A Nuvemshop reordena as tags em ordem alfabética ao
+ * gravar, então tags são comparadas como conjunto (sem caixa nem espaços).
+ */
+export function sameSeoValue(field: SeoField, a: unknown, b: unknown): boolean {
+  if (field !== 'tags') return seoText(a) === seoText(b);
+  const normalize = (value: unknown) =>
+    seoText(value).split(',').map((token) => token.trim().toLowerCase()).filter(Boolean).sort().join(',');
+  return normalize(a) === normalize(b);
+}
+
 async function auth(): Promise<{ base: string; headers: Record<string, string> }> {
   const storeId = await resolveNuvemshopStoreId();
   if (!storeId) throw new NuvemshopSeoError(401, 'Loja da Nuvemshop não configurada.');
@@ -212,7 +223,7 @@ export async function pushSeoToNuvemshop(
     const next = hubValue(seo, field);
     const existing = current[field] ?? '';
     const writable = state === 'template' || (state === 'empty' && !existing);
-    if (next && writable && next !== existing) {
+    if (next && writable && !sameSeoValue(field, next, existing)) {
       changes.push({ field, previous: product[field] ?? null, next: channelValue(field, next) });
       planned[field] = next;
     } else if (existing) {
@@ -246,7 +257,7 @@ export async function restoreSeoOnNuvemshop(
   const body: Record<string, unknown> = {};
   const conflicts: string[] = [];
   for (const change of changes) {
-    if (seoText(product[change.field]) === seoText(change.next)) {
+    if (sameSeoValue(change.field, product[change.field], change.next)) {
       body[change.field] = change.previous ?? (change.field === 'tags' ? '' : { pt: '' });
     } else {
       conflicts.push(change.field);
