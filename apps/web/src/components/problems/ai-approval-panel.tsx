@@ -209,19 +209,19 @@ export function AiApprovalPanel({
     }
   };
 
-  /** Pais "com variações" sem variação: o Bling recusa o PATCH; o operador corrige no Bling. */
+  /** V sem variações e E sem componentes: o Bling recusa o PATCH; o operador corrige no Bling. */
   const downloadEmptyParents = async () => {
     try {
-      const response = await fetch(`${API_BASE_URL}/api/admin/catalog/empty-variation-parents.csv`, { credentials: 'include' });
+      const response = await fetch(`${API_BASE_URL}/api/admin/catalog/broken-format-products.csv`, { credentials: 'include' });
       if (!response.ok) throw new Error('csv_failed');
       const url = URL.createObjectURL(await response.blob());
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = 'pais-sem-variacoes.csv';
+      anchor.download = 'produtos-formato-quebrado.csv';
       anchor.click();
       URL.revokeObjectURL(url);
     } catch {
-      onNotice('Não foi possível baixar a lista de produtos sem variações.');
+      onNotice('Não foi possível baixar a lista de produtos com formato quebrado.');
     }
   };
 
@@ -541,7 +541,7 @@ export function AiApprovalPanel({
           className="inline-flex min-h-0 items-center gap-1.5 font-semibold text-text-muted underline-offset-2 hover:text-text-primary hover:underline"
         >
           <Download className="h-3.5 w-3.5" aria-hidden />
-          Produtos com variações sem variação (CSV)
+          Produtos com formato quebrado no Bling (CSV)
         </button>
       </div>
     </div>

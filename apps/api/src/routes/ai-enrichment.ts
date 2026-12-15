@@ -6,7 +6,7 @@ import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
 import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch, getAiQueue } from '../queues/ai-enrichment-worker.js';
 import { enqueueApprovalBatch, enqueueResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
-import { approveSuggestion } from '../services/ai-approval.service.js';
+import { approveSuggestion, brokenFormatReason, EMPTY_COMPOSITION_MESSAGE } from '../services/ai-approval.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
 
 export const aiEnrichmentRouter = Router();
@@ -194,36 +194,69 @@ aiEnrichmentRouter.post('/api/admin/ai/resend-descriptions', admin, async (req: 
 });
 
 /**
- * CSV dos pais "com variações" sem nenhuma variação no Bling (o ERP recusa o
- * PATCH). Lista para o operador corrigir no Bling — o HUB não altera `formato`.
+ * CSV dos cadastros que o Bling recusa em qualquer PATCH: `V` sem variações e
+ * `E` sem componentes. Junta o que o snapshot local mostra com o que o Bling
+ * já recusou de fato (o snapshot pode estar desatualizado). O operador corrige
+ * no Bling — o HUB não altera `formato`.
  */
-aiEnrichmentRouter.get('/api/admin/catalog/empty-variation-parents.csv', reader, async (_req: Request, res: Response, next: NextFunction) => {
+async function brokenFormatProductsCsv(_req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const rows = await query<{ erp_id: string; erp_sku: string | null; name: string | null; formato: string | null; variacoes: unknown }>(
+    const snapshot = await query<{ erp_id: string; erp_sku: string | null; name: string | null; formato: string | null; variacoes: unknown; estrutura: unknown }>(
       `SELECT mp.erp_id, mp.erp_sku, mp.name,
               mp.last_bling_snapshot->>'formato' AS formato,
-              mp.last_bling_snapshot->'variacoes' AS variacoes
+              mp.last_bling_snapshot->'variacoes' AS variacoes,
+              mp.last_bling_snapshot->'estrutura' AS estrutura
        FROM master_products mp
        WHERE mp.catalog_status = 'active' AND mp.archived_at IS NULL
-         AND mp.last_bling_snapshot->>'formato' = 'V'
-       ORDER BY mp.erp_sku`
+         AND mp.last_bling_snapshot->>'formato' IN ('V', 'E')`
     );
-    const empty = rows.rows.filter((row) => {
-      const list = typeof row.variacoes === 'string' ? JSON.parse(row.variacoes) : row.variacoes;
-      return Array.isArray(list) && list.length === 0;
-    });
+    const rejected = await query<{ erp_id: string; erp_sku: string | null; name: string | null; formato: string | null; error: string }>(
+      `SELECT DISTINCT mp.erp_id, mp.erp_sku, mp.name, mp.last_bling_snapshot->>'formato' AS formato, i.error
+       FROM ai_approval_batch_items i
+       JOIN ai_enrichment_suggestions s ON s.id = i.suggestion_id
+       JOIN master_products mp ON mp.id = s.product_id
+       WHERE i.status = 'failed' AND mp.catalog_status = 'active' AND mp.archived_at IS NULL
+         AND (i.error LIKE 'Obrigat%varia%' OR i.error LIKE '%Obrigat%componente%')`
+    );
+    const byErpId = new Map<string, { erp_id: string; erp_sku: string | null; name: string | null; formato: string; motivo: string }>();
+    for (const row of snapshot.rows) {
+      const reason = brokenFormatReason(row.formato, row.variacoes, row.estrutura);
+      if (!reason) continue;
+      byErpId.set(row.erp_id, {
+        ...row,
+        formato: row.formato ?? '',
+        motivo: reason === EMPTY_COMPOSITION_MESSAGE ? 'Com composição sem componentes' : 'Com variações sem variações',
+      });
+    }
+    for (const row of rejected.rows) {
+      if (byErpId.has(row.erp_id)) continue;
+      const composition = /componente/i.test(row.error);
+      byErpId.set(row.erp_id, {
+        ...row,
+        formato: row.formato ?? (composition ? 'E' : 'V'),
+        motivo: composition ? 'Bling recusou: sem componentes' : 'Bling recusou: sem variações',
+      });
+    }
     const cell = (value: string | null) => {
       const text = (value ?? '').replace(/\r?\n/g, ' ');
       return /[;"]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
     };
-    const csv = ['erp_id;sku;nome;formato', ...empty.map((row) => [row.erp_id, row.erp_sku, row.name, row.formato].map(cell).join(';'))].join('\r\n');
+    const rows = [...byErpId.values()].sort((a, b) => (a.erp_sku ?? '').localeCompare(b.erp_sku ?? ''));
+    const csv = [
+      'erp_id;sku;nome;formato;motivo',
+      ...rows.map((row) => [row.erp_id, row.erp_sku, row.name, row.formato, row.motivo].map(cell).join(';')),
+    ].join('\r\n');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="pais-sem-variacoes.csv"');
+    res.setHeader('Content-Disposition', 'attachment; filename="produtos-formato-quebrado.csv"');
     res.status(200).send(`\uFEFF${csv}\r\n`);
   } catch (error) {
     next(error);
   }
-});
+}
+
+aiEnrichmentRouter.get('/api/admin/catalog/broken-format-products.csv', reader, brokenFormatProductsCsv);
+/** Caminho antigo mantido para links já distribuídos. */
+aiEnrichmentRouter.get('/api/admin/catalog/empty-variation-parents.csv', reader, brokenFormatProductsCsv);
 
 /** Progresso do lote de aprovação (polling da UI). Sem batchId devolve o mais recente. */
 aiEnrichmentRouter.get('/api/admin/ai/approval-status', reader, async (req: Request, res: Response, next: NextFunction) => {

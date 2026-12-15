@@ -417,7 +417,7 @@ describe('fila e rotas de enriquecimento por IA', () => {
     expect(row.rows[0].bling_sync_status).toBe('resent');
   });
 
-  it('reenvio de pai com variações vazio falha sem PATCH e continua needs_resend', async () => {
+  it('reenvio de pai com variações vazio falha sem PATCH e sai de needs_resend (rejected_local)', async () => {
     const productId = await insertProduct({ erpId: '928', sku: 'RSD-V0', name: 'Pai vazio' });
     await query(
       `UPDATE master_products SET product_format = 'V', last_bling_snapshot = '{"formato":"V","variacoes":[]}'::jsonb WHERE id = $1`,
@@ -443,15 +443,52 @@ describe('fila e rotas de enriquecimento por IA', () => {
     const row = await query<{ bling_sync_status: string }>(
       `SELECT bling_sync_status FROM ai_enrichment_suggestions WHERE suggested_description = '<p>Pai vazio desc</p>'`
     );
-    expect(row.rows[0].bling_sync_status).toBe('needs_resend');
+    // Formato quebrado não melhora com nova tentativa: sai da fila e libera a proteção do upsert.
+    expect(row.rows[0].bling_sync_status).toBe('rejected_local');
+  });
 
+  it('produto com composição sem componentes: 422 local na aprovação e no reenvio, sem PATCH', async () => {
+    const pendingProduct = await insertProduct({ erpId: '929', sku: 'KIT-E0', name: 'Kit sem componentes' });
+    await query(
+      `UPDATE master_products SET product_format = 'E', last_bling_snapshot = '{"formato":"E","estrutura":{"componentes":[]}}'::jsonb WHERE id = $1`,
+      [pendingProduct]
+    );
+    const { suggestionId } = await processAiEnrichmentJob(pendingProduct, fakeService as never);
+    const before = erpCalls.length;
+    const approve = await request(app)
+      .post(`/api/admin/ai/suggestions/${suggestionId}/approve`)
+      .set('Cookie', cookies.get('admin')!);
+    expect(approve.status).toBe(422);
+    expect(approve.body.message).toContain('Produto com composição sem nenhum componente no Bling: corrija no Bling');
+
+    const resendProduct = await insertProduct({ erpId: '930E', sku: 'KIT-E1', name: 'Kit sem estrutura' });
+    await query(`UPDATE master_products SET last_bling_snapshot = '{"formato":"E"}'::jsonb WHERE id = $1`, [resendProduct]);
+    const inserted = await query<{ id: string }>(
+      `INSERT INTO ai_enrichment_suggestions (product_id, suggested_description, status, bling_sync_status)
+       VALUES ($1, '<p>Kit desc</p>', 'approved', 'needs_resend') RETURNING id::text AS id`,
+      [resendProduct]
+    );
+    await request(app).post('/api/admin/ai/resend-descriptions').set('Cookie', cookies.get('admin')!).send({ ids: [inserted.rows[0].id] });
+    expect(erpCalls.length).toBe(before);
+    const row = await query<{ bling_sync_status: string }>(
+      `SELECT bling_sync_status FROM ai_enrichment_suggestions WHERE suggested_description = '<p>Kit desc</p>'`
+    );
+    expect(row.rows[0].bling_sync_status).toBe('rejected_local');
+  });
+
+  it('CSV de formato quebrado lista V sem variações e E sem componentes com o motivo', async () => {
     const csv = await request(app)
-      .get('/api/admin/catalog/empty-variation-parents.csv')
+      .get('/api/admin/catalog/broken-format-products.csv')
       .set('Cookie', cookies.get('operator')!);
     expect(csv.status).toBe(200);
     expect(csv.headers['content-type']).toContain('text/csv');
-    expect(csv.text).toContain('erp_id;sku;nome;formato');
-    expect(csv.text).toContain('928;RSD-V0;Pai vazio;V');
+    expect(csv.text).toContain('erp_id;sku;nome;formato;motivo');
+    expect(csv.text).toContain('928;RSD-V0;Pai vazio;V;Com variações sem variações');
+    expect(csv.text).toContain('929;KIT-E0;Kit sem componentes;E;Com composição sem componentes');
+    expect(csv.text).toContain('930E;KIT-E1;Kit sem estrutura;E;Com composição sem componentes');
+    // O caminho antigo continua servindo o mesmo arquivo.
+    const legacy = await request(app).get('/api/admin/catalog/empty-variation-parents.csv').set('Cookie', cookies.get('operator')!);
+    expect(legacy.text).toBe(csv.text);
   });
 
   it('aprovar espelha peso em kg e dimensões em cm (sugestão vem em g e mm)', async () => {

@@ -27,23 +27,42 @@ export interface SuggestionRow {
   bling_sync_status?: string | null;
   erp_format?: string | null;
   erp_variations?: unknown;
+  erp_structure?: unknown;
 }
 
 export const EMPTY_VARIATION_PARENT_MESSAGE =
   'Produto com variações sem nenhuma variação no Bling: corrija no Bling (mude para Simples ou cadastre as variações).';
+export const EMPTY_COMPOSITION_MESSAGE =
+  'Produto com composição sem nenhum componente no Bling: corrija no Bling (mude para Simples ou cadastre os componentes).';
+
+/** Mensagens locais e do Bling para cadastro que nenhum PATCH consegue gravar. */
+const BROKEN_FORMAT_ERROR = /sem nenhuma? (variação|componente) no Bling|Obrigat\S* informar (as variações|ao menos um componente)/i;
+
+function parseJson(value: unknown): unknown {
+  return typeof value === 'string' ? (JSON.parse(value) as unknown) : value;
+}
 
 /**
- * O Bling recusa qualquer PATCH num pai "com variações" que não tem variação
- * ("Obrigatório informar as variações do produto"). Detectamos pelo snapshot
- * local — zero chamada ao ERP. Snapshot sem a chave `variacoes` não bloqueia.
+ * Cadastro que o Bling recusa em qualquer PATCH, detectado pelo snapshot local
+ * (zero chamada ao ERP):
+ * - `V` com `variacoes: []` ("Obrigatório informar as variações do produto");
+ *   snapshot sem a chave `variacoes` não bloqueia.
+ * - `E` sem `estrutura.componentes` ou com a lista vazia ("Obrigatório informar
+ *   ao menos um componente").
  */
-function assertWritableInErp(suggestion: SuggestionRow): void {
-  const variations = typeof suggestion.erp_variations === 'string'
-    ? (JSON.parse(suggestion.erp_variations) as unknown)
-    : suggestion.erp_variations;
-  if (suggestion.erp_format === 'V' && Array.isArray(variations) && variations.length === 0) {
-    throw Object.assign(new Error(EMPTY_VARIATION_PARENT_MESSAGE), { statusCode: 422 });
+export function brokenFormatReason(format: string | null | undefined, variations: unknown, structure: unknown): string | null {
+  const variationList = parseJson(variations);
+  if (format === 'V' && Array.isArray(variationList) && variationList.length === 0) return EMPTY_VARIATION_PARENT_MESSAGE;
+  if (format === 'E') {
+    const components = (parseJson(structure) as { componentes?: unknown } | null)?.componentes;
+    if (!Array.isArray(components) || components.length === 0) return EMPTY_COMPOSITION_MESSAGE;
   }
+  return null;
+}
+
+function assertWritableInErp(suggestion: SuggestionRow): void {
+  const reason = brokenFormatReason(suggestion.erp_format, suggestion.erp_variations, suggestion.erp_structure);
+  if (reason) throw Object.assign(new Error(reason), { statusCode: 422 });
 }
 
 export function gramsToKg(grams: number): number {
@@ -74,7 +93,8 @@ export async function findSuggestion(id: string): Promise<SuggestionRow | null> 
             s.attributes_justification,
             s.model, s.status, s.created_at, s.bling_sync_status,
             mp.last_bling_snapshot->>'formato' AS erp_format,
-            mp.last_bling_snapshot->'variacoes' AS erp_variations
+            mp.last_bling_snapshot->'variacoes' AS erp_variations,
+            mp.last_bling_snapshot->'estrutura' AS erp_structure
      FROM ai_enrichment_suggestions s
      INNER JOIN master_products mp ON mp.id = s.product_id
      WHERE s.id = $1
@@ -227,9 +247,22 @@ export async function resendDescription(id: string): Promise<{ id: string; resen
   if (!suggestion.suggested_description?.trim()) {
     throw Object.assign(new Error('A sugestão não tem descrição para reenviar.'), { statusCode: 422 });
   }
-  assertWritableInErp(suggestion);
-  const erp = await writableErp();
-  await erp.updateProductData!(suggestion.erp_id, { description: suggestion.suggested_description });
+  try {
+    assertWritableInErp(suggestion);
+    const erp = await writableErp();
+    await erp.updateProductData!(suggestion.erp_id, { description: suggestion.suggested_description });
+  } catch (error) {
+    // Formato quebrado (local ou recusado pelo Bling) não melhora com nova tentativa:
+    // sai de 'needs_resend' para 'rejected_local' e libera a proteção do upsert.
+    if (error instanceof Error && BROKEN_FORMAT_ERROR.test(error.message)) {
+      await query(
+        `UPDATE ai_enrichment_suggestions SET bling_sync_status = 'rejected_local', bling_synced_at = now()
+         WHERE id = $1 AND bling_sync_status = 'needs_resend'`,
+        [id]
+      );
+    }
+    throw error;
+  }
   await query(
     `UPDATE ai_enrichment_suggestions SET bling_sync_status = 'resent', bling_synced_at = now()
      WHERE id = $1 AND bling_sync_status = 'needs_resend'`,
