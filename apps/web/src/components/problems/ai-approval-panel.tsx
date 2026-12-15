@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Download, Sparkles, X } from 'lucide-react';
 import { API_BASE_URL, apiFetch } from '../../utils/api-client';
+import { SeoPushPanel } from './seo-push-panel';
 
 export interface AiSuggestion {
   id: string;
@@ -292,6 +293,8 @@ export function AiApprovalPanel({
           </button>
         ))}
       </div>
+
+      {tab === 'seo' && canWrite && <SeoPushPanel onNotice={onNotice} />}
 
       {approval && (
         <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3" role="status">

@@ -34,4 +34,6 @@ Não existem `meta_description` nem `slug` com esses nomes.
 - Mudar `handle` de produto publicado muda a URL e pode quebrar links e posicionamento.
 - Não se sabe se a integração Multiloja do Bling regrava esses campos; testar em 1 produto antes.
 
-Regra implementada: na criação, enviar tudo; em anúncio existente, preencher `seo_title`/`seo_description`/`tags` só quando vazios (ler antes com GET) e nunca alterar `handle` de produto publicado.
+Regra implementada (Opção 2 do operador): na criação, enviar tudo; em anúncio existente, substituir só o SEO do modelo automático, preencher vazio, preservar edição manual, nunca alterar `handle`, com backup e rollback. Detalhes em `docs/arquitetura-reversa.md`.
+
+Observação dos dados reais: `seo_title`, `seo_description` e `handle` vêm como objeto por idioma (`{ "pt": … }`), não como string do exemplo da documentação.

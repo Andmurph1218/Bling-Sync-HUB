@@ -1,5 +1,5 @@
 import { OAuthTokenManager } from '../oauth-token-manager.js';
-import { ChannelSeo, SeoPushResult } from '../strategy/types.js';
+import { ChannelSeo, SeoField, SeoFieldChange, SeoPushOptions, SeoPushResult } from '../strategy/types.js';
 import { NUVEMSHOP_FETCH_TIMEOUT_MS, resolveNuvemshopStoreId } from './nuvemshop-listing.js';
 import { nuvemshopFetch } from './nuvemshop-http.js';
 
@@ -85,12 +85,66 @@ export class NuvemshopSeoError extends Error {
   }
 }
 
-/** Valor vazio na Nuvemshop: string em branco, null ou objeto por idioma sem texto. */
-function isBlank(value: unknown): boolean {
-  if (value === null || value === undefined) return true;
-  if (typeof value === 'string') return value.trim() === '';
-  if (typeof value === 'object') return Object.values(value as Record<string, unknown>).every(isBlank);
-  return false;
+/** Texto do campo como a Nuvemshop devolve: string ou objeto por idioma (`pt` primeiro). */
+export function seoText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const first = record.pt ?? Object.values(record).find((item) => typeof item === 'string' && item.trim());
+    return typeof first === 'string' ? first.trim() : '';
+  }
+  return '';
+}
+
+const TEMPLATE_TITLE_SUFFIX = /\s?\|\s?JHSHOPPING$/;
+const TEMPLATE_TAG = /^[a-z0-9][a-z0-9-]*$/;
+
+/**
+ * SEO gerado pelo modelo automático antigo da loja — CONSERVADOR: só `true`
+ * quando os três campos batem ao mesmo tempo com o padrão confirmado nos
+ * anúncios reais (14/12/2026):
+ * 1. `seo_title` = "<CÓDIGO> - <nome> | JHSHOPPING";
+ * 2. `seo_description` começa com "Compre " e contém "código <CÓDIGO>";
+ * 3. `tags` só tem termos minúsculos sem espaço (como o modelo gera) e um deles
+ *    é o próprio <CÓDIGO>.
+ * O <CÓDIGO> é o prefixo do título, não o SKU do HUB (são diferentes nos dados
+ * reais). Qualquer desvio = tratado como edição manual e preservado.
+ * Campo vazio nunca é template (é "vazio": preenche-se só ele).
+ */
+export function isTemplateSeo(current: { seo_title?: unknown; seo_description?: unknown; tags?: unknown }): boolean {
+  const title = seoText(current.seo_title);
+  const description = seoText(current.seo_description);
+  const tags = seoText(current.tags);
+  if (!title || !description || !tags) return false;
+  if (!TEMPLATE_TITLE_SUFFIX.test(title)) return false;
+  const separator = title.indexOf(' - ');
+  if (separator <= 0) return false;
+  const code = title.slice(0, separator).trim();
+  if (!code || /\s/.test(code)) return false;
+  if (!description.startsWith('Compre ')) return false;
+  if (!description.toLowerCase().includes(` código ${code.toLowerCase()}`)) return false;
+  const tokens = tags.split(',').map((token) => token.trim());
+  if (tokens.some((token) => !TEMPLATE_TAG.test(token))) return false;
+  return tokens.includes(code.toLowerCase()) || tokens.includes(slugify(code));
+}
+
+export type SeoState = 'template' | 'manual' | 'empty';
+
+/** Estado do SEO no canal: algum campo vazio → 'empty'; senão template ou manual. */
+export function classifySeo(current: { seo_title?: unknown; seo_description?: unknown; tags?: unknown }): SeoState {
+  if (!seoText(current.seo_title) || !seoText(current.seo_description) || !seoText(current.tags)) return 'empty';
+  return isTemplateSeo(current) ? 'template' : 'manual';
+}
+
+const SEO_FIELDS: SeoField[] = ['seo_title', 'seo_description', 'tags'];
+
+function hubValue(seo: ChannelSeo, field: SeoField): string | undefined {
+  return field === 'seo_title' ? seo.title : field === 'seo_description' ? seo.description : seo.tags;
+}
+
+function channelValue(field: SeoField, text: string): unknown {
+  return field === 'tags' ? text : { pt: text };
 }
 
 async function auth(): Promise<{ base: string; headers: Record<string, string> }> {
@@ -109,37 +163,15 @@ async function auth(): Promise<{ base: string; headers: Record<string, string> }
   };
 }
 
-/**
- * Anúncio já publicado: lê o produto na Nuvemshop e só preenche o que está
- * VAZIO lá (seo_title, seo_description, tags). Valor preenchido — inclusive
- * editado à mão pelo operador — é mantido. `handle` nunca é alterado aqui
- * (mudar a URL de produto publicado quebra links e posicionamento).
- * Sem campo vazio, nenhum PUT é feito. Rodar duas vezes não muda nada.
- */
-export async function pushSeoToNuvemshop(listingId: string, seo: ChannelSeo): Promise<SeoPushResult> {
-  const { base, headers } = await auth();
-  const url = `${base}/products/${encodeURIComponent(listingId)}`;
-  const current = await nuvemshopFetch(url, { headers, signal: AbortSignal.timeout(NUVEMSHOP_FETCH_TIMEOUT_MS) });
-  if (current.status !== 200) {
-    throw new NuvemshopSeoError(current.status, `Nuvemshop respondeu ${current.status} ao ler o anúncio ${listingId}.`);
+async function readListing(url: string, headers: Record<string, string>, listingId: string): Promise<Record<string, unknown>> {
+  const response = await nuvemshopFetch(url, { headers, signal: AbortSignal.timeout(NUVEMSHOP_FETCH_TIMEOUT_MS) });
+  if (response.status !== 200) {
+    throw new NuvemshopSeoError(response.status, `Nuvemshop respondeu ${response.status} ao ler o anúncio ${listingId}.`);
   }
-  const product = (await current.json().catch(() => ({}))) as Record<string, unknown>;
+  return (await response.json().catch(() => ({}))) as Record<string, unknown>;
+}
 
-  const planned: Array<['seo_title' | 'seo_description' | 'tags', string | undefined]> = [
-    ['seo_title', seo.title],
-    ['seo_description', seo.description],
-    ['tags', seo.tags],
-  ];
-  const body: Record<string, unknown> = {};
-  const kept: SeoPushResult['kept'] = [];
-  for (const [field, value] of planned) {
-    if (!value) continue;
-    if (isBlank(product[field])) body[field] = field === 'tags' ? value : { pt: value };
-    else kept.push(field);
-  }
-  const sent = Object.keys(body);
-  if (sent.length === 0) return { status: 'skipped', sent, kept };
-
+async function putSeo(url: string, headers: Record<string, string>, body: Record<string, unknown>): Promise<void> {
   const response = await nuvemshopFetch(url, {
     method: 'PUT',
     headers,
@@ -150,5 +182,77 @@ export async function pushSeoToNuvemshop(listingId: string, seo: ChannelSeo): Pr
     const detail = await response.text().catch(() => '');
     throw new NuvemshopSeoError(response.status, `Nuvemshop respondeu ${response.status} ao gravar o SEO.${detail ? ` ${detail.slice(0, 200)}` : ''}`);
   }
-  return { status: 'sent', sent, kept };
+}
+
+/**
+ * Anúncio já publicado, modo seguro (regra da Opção 2):
+ * - SEO do modelo automático (`isTemplateSeo`) → substituído pelo do HUB;
+ * - campo vazio → preenchido (só ele);
+ * - qualquer outro valor (edição manual) → preservado;
+ * - `handle` NUNCA é enviado (mudar URL publicada quebra links e posicionamento).
+ * `onBeforeWrite` recebe os valores anteriores antes do PUT (backup de rollback).
+ * `dryRun` só lê e classifica. Sem mudança, não há PUT; rodar de novo não muda nada.
+ */
+export async function pushSeoToNuvemshop(
+  listingId: string,
+  seo: ChannelSeo,
+  options: SeoPushOptions = {}
+): Promise<SeoPushResult> {
+  const { base, headers } = await auth();
+  const url = `${base}/products/${encodeURIComponent(listingId)}`;
+  const product = await readListing(url, headers, listingId);
+  const current: Partial<Record<SeoField, string>> = {};
+  for (const field of SEO_FIELDS) current[field] = seoText(product[field]);
+  const state = classifySeo(product);
+
+  const changes: SeoFieldChange[] = [];
+  const kept: string[] = [];
+  const planned: Partial<Record<SeoField, string>> = {};
+  for (const field of SEO_FIELDS) {
+    const next = hubValue(seo, field);
+    const existing = current[field] ?? '';
+    const writable = state === 'template' || (state === 'empty' && !existing);
+    if (next && writable && next !== existing) {
+      changes.push({ field, previous: product[field] ?? null, next: channelValue(field, next) });
+      planned[field] = next;
+    } else if (existing) {
+      kept.push(field);
+    }
+  }
+
+  const classification: SeoPushResult['classification'] =
+    changes.length === 0 ? (state === 'manual' ? 'preserve' : 'skip') : state === 'template' ? 'overwrite' : 'fill';
+  const summary = { classification, sent: changes.map((change) => change.field), kept, current, planned };
+  if (changes.length === 0) return { status: 'skipped', ...summary };
+  if (options.dryRun) return { status: 'planned', ...summary };
+
+  await options.onBeforeWrite?.(changes);
+  await putSeo(url, headers, Object.fromEntries(changes.map((change) => [change.field, change.next])));
+  return { status: 'sent', ...summary };
+}
+
+/**
+ * Rollback de um envio: devolve o valor anterior de cada campo, mas só onde a
+ * Nuvemshop ainda tem exatamente o valor que o HUB gravou. Se alguém editou
+ * depois, o campo vira conflito e não é tocado.
+ */
+export async function restoreSeoOnNuvemshop(
+  listingId: string,
+  changes: SeoFieldChange[]
+): Promise<{ restored: string[]; conflicts: string[] }> {
+  const { base, headers } = await auth();
+  const url = `${base}/products/${encodeURIComponent(listingId)}`;
+  const product = await readListing(url, headers, listingId);
+  const body: Record<string, unknown> = {};
+  const conflicts: string[] = [];
+  for (const change of changes) {
+    if (seoText(product[change.field]) === seoText(change.next)) {
+      body[change.field] = change.previous ?? (change.field === 'tags' ? '' : { pt: '' });
+    } else {
+      conflicts.push(change.field);
+    }
+  }
+  const restored = Object.keys(body);
+  if (restored.length > 0) await putSeo(url, headers, body);
+  return { restored, conflicts };
 }

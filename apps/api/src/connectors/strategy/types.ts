@@ -298,7 +298,25 @@ export interface MarketplaceConnector {
    * SEO do HUB em anúncio já publicado. Só preenche o que está vazio no canal e
    * nunca altera a URL (handle). Canal sem campo de SEO não implementa.
    */
-  pushSeo?(listingId: string, seo: HubSeoInput): Promise<SeoPushResult>;
+  pushSeo?(listingId: string, seo: HubSeoInput, options?: SeoPushOptions): Promise<SeoPushResult>;
+  /** Rollback: devolve os valores anteriores só onde o canal ainda tem o valor que o HUB gravou. */
+  restoreSeo?(listingId: string, changes: SeoFieldChange[]): Promise<{ restored: string[]; conflicts: string[] }>;
+}
+
+export type SeoField = 'seo_title' | 'seo_description' | 'tags';
+
+export interface SeoFieldChange {
+  field: SeoField;
+  /** Valor como o canal devolve (pode ser objeto por idioma). */
+  previous: unknown;
+  next: unknown;
+}
+
+export interface SeoPushOptions {
+  /** Só lê e classifica (preview); nenhum PUT. */
+  dryRun?: boolean;
+  /** Chamado antes do PUT com os valores anteriores — backup para rollback. */
+  onBeforeWrite?: (changes: SeoFieldChange[]) => Promise<void>;
 }
 
 /** SEO como o HUB guarda (camada PIM): cada canal traduz para os próprios campos. */
@@ -310,10 +328,20 @@ export interface HubSeoInput {
 }
 
 export interface SeoPushResult {
-  status: 'sent' | 'skipped';
-  /** Campos gravados no canal (estavam vazios lá). */
+  /** 'planned' = dry-run com algo a enviar. */
+  status: 'sent' | 'skipped' | 'planned';
+  /**
+   * overwrite: SEO atual é do modelo automático → substituído pelo do HUB;
+   * fill: havia campo vazio → só o vazio é preenchido;
+   * preserve: SEO atual parece editado à mão → nada muda;
+   * skip: nada a fazer (sem SEO no HUB ou já igual).
+   */
+  classification: 'overwrite' | 'fill' | 'preserve' | 'skip';
+  /** Campos gravados (ou que seriam, no dry-run). */
   sent: string[];
-  /** Campos mantidos porque já estavam preenchidos no canal. */
+  /** Campos mantidos como estão no canal. */
   kept: string[];
+  current?: Partial<Record<SeoField, string>>;
+  planned?: Partial<Record<SeoField, string>>;
   reason?: string;
 }
