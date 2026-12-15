@@ -170,8 +170,8 @@ describe('buildNuvemshopDraft', () => {
     expect(draft!.seo!.title!.length).toBeLessThanOrEqual(70);
     const body = buildNuvemshopProductBody(draft!);
     expect(body).toMatchObject({
-      seo_title: draft!.seo!.title,
-      seo_description: draft!.seo!.description,
+      seo_title: { pt: draft!.seo!.title },
+      seo_description: { pt: draft!.seo!.description },
       tags: 'camiseta dry fit, proteção uv, camiseta masculina',
       handle: { pt: 'camiseta-dry-fit-masculina-uv50' },
     });

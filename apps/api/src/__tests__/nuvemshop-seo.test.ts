@@ -69,15 +69,15 @@ describe('pushSeoToNuvemshop — anúncio existente', () => {
   });
 
   it('seo_title vazio e seo_description preenchida → o PUT leva só os vazios, nunca handle', async () => {
-    remote = { id: 555, seo_title: '', seo_description: 'Texto do operador', tags: '', handle: { pt: 'url-antiga' } };
+    remote = { id: 555, seo_title: { pt: '' }, seo_description: { pt: 'Texto do operador' }, tags: '', handle: { pt: 'url-antiga' } };
     const result = await pushSeoToNuvemshop('555', SEO);
     expect(result).toEqual({ status: 'sent', sent: ['seo_title', 'tags'], kept: ['seo_description'] });
     const put = calls.find((call) => call.method === 'PUT');
     expect(put?.url).toContain('/998877/products/555');
-    expect(put?.body).toEqual({ seo_title: SEO.title, tags: SEO.tags });
+    expect(put?.body).toEqual({ seo_title: { pt: SEO.title }, tags: SEO.tags });
     expect(put?.body).not.toHaveProperty('handle');
     expect(put?.body).not.toHaveProperty('seo_description');
-    expect(remote.seo_description).toBe('Texto do operador');
+    expect(remote.seo_description).toEqual({ pt: 'Texto do operador' });
     expect(remote.handle).toEqual({ pt: 'url-antiga' });
   });
 
@@ -105,7 +105,7 @@ describe('pushSeoToNuvemshop — anúncio existente', () => {
       `INSERT INTO channel_listing_links (product_id, channel, listing_id, link_status) VALUES ($1, 'nuvemshop', '777', 'vinculado')`,
       [productId]
     );
-    remote = { id: 777, seo_title: '', seo_description: '', tags: 'tag do operador', handle: { pt: 'url-publicada' } };
+    remote = { id: 777, seo_title: { pt: '' }, seo_description: null, tags: 'tag do operador', handle: { pt: 'url-publicada' } };
 
     const batch = await enqueueSeoPushBatch({ productIds: [productId] }, null);
     expect(batch.queued).toBe(1);

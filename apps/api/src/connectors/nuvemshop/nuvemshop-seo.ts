@@ -7,7 +7,8 @@ import { nuvemshopFetch } from './nuvemshop-http.js';
  * SEO vive no HUB (camada PIM) e só vai para a Nuvemshop: o Bling v3 não tem
  * campo de SEO e o Mercado Livre também não. Limites da API 2025-03:
  * seo_title ≤ 70, seo_description ≤ 320, tags = string separada por vírgula,
- * handle = URL do produto (por idioma).
+ * handle = URL do produto. seo_title, seo_description e handle são objetos por
+ * idioma na leitura real (`{ "pt": "..." }`), então o HUB envia no mesmo formato.
  */
 export const NUVEMSHOP_SEO_TITLE_MAX = 70;
 export const NUVEMSHOP_SEO_DESCRIPTION_MAX = 320;
@@ -70,8 +71,8 @@ export function buildChannelSeo(product: {
 export function nuvemshopSeoCreateFields(seo: ChannelSeo | undefined): Record<string, unknown> {
   if (!seo) return {};
   return {
-    ...(seo.title ? { seo_title: seo.title } : {}),
-    ...(seo.description ? { seo_description: seo.description } : {}),
+    ...(seo.title ? { seo_title: { pt: seo.title } } : {}),
+    ...(seo.description ? { seo_description: { pt: seo.description } } : {}),
     ...(seo.tags ? { tags: seo.tags } : {}),
     ...(seo.handle ? { handle: { pt: seo.handle } } : {}),
   };
@@ -129,11 +130,11 @@ export async function pushSeoToNuvemshop(listingId: string, seo: ChannelSeo): Pr
     ['seo_description', seo.description],
     ['tags', seo.tags],
   ];
-  const body: Record<string, string> = {};
+  const body: Record<string, unknown> = {};
   const kept: SeoPushResult['kept'] = [];
   for (const [field, value] of planned) {
     if (!value) continue;
-    if (isBlank(product[field])) body[field] = value;
+    if (isBlank(product[field])) body[field] = field === 'tags' ? value : { pt: value };
     else kept.push(field);
   }
   const sent = Object.keys(body);
