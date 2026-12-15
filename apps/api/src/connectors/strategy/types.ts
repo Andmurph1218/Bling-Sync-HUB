@@ -144,6 +144,7 @@ export interface ErpConnector {
     data: {
       title?: string;
       description?: string;
+      shortDescription?: string;
       ncm?: string;
       status?: 'A' | 'I';
       weight?: number;

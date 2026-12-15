@@ -5,6 +5,7 @@ import { query } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
 import { processFragileJob, selectFragileCandidates } from '../services/fragile-catalog.service.js';
 import { GeminiEnrichmentService } from '../services/gemini-enrichment.service.js';
+import { deriveShortDescription } from '../services/short-description.js';
 import { recordDeadLetter } from './dead-letters.js';
 
 export const AI_ENRICHMENT_QUEUE_NAME = 'ai-enrichment-queue';
@@ -271,6 +272,7 @@ export async function processAiEnrichmentJob(
     id: string;
     name: string | null;
     description: string | null;
+    short_description: string | null;
     brand: string | null;
     category: string | null;
     ncm: string | null;
@@ -279,7 +281,7 @@ export async function processAiEnrichmentJob(
     meta_description: string | null;
     seo_slug: string | null;
   }>(
-    `SELECT mp.id::text AS id, mp.name, mp.description, mp.brand, mp.category, mp.ncm,
+    `SELECT mp.id::text AS id, mp.name, mp.description, mp.short_description, mp.brand, mp.category, mp.ncm,
             mp.erp_sku, mp.keywords, mp.meta_description, mp.seo_slug
      FROM master_products mp
      WHERE mp.id = $1 AND mp.catalog_status = 'active' AND mp.archived_at IS NULL
@@ -342,6 +344,13 @@ export async function processAiEnrichmentJob(
     );
   }
 
+  // Descrição curta (descricaoCurta, texto puro): só quando o cadastro não tem
+  // nenhuma — nunca substitui a curta existente. É o recorte de abertura da
+  // descrição rica (sugerida agora ou já existente), sem outra chamada à IA.
+  const suggestedShortDescription = product.short_description?.trim()
+    ? null
+    : deriveShortDescription(suggestedDescription ?? product.description, name);
+
   // SEO: só gera quando tags, meta description e slug estiverem todos vazios.
   let seo: { tags: string[]; metaDescription: string | null; slug: string | null } | null = null;
   const hasSeo =
@@ -388,6 +397,7 @@ export async function processAiEnrichmentJob(
   const hasContent =
     suggestedNcm ||
     suggestedDescription?.trim() ||
+    suggestedShortDescription ||
     suggestedName ||
     (seo && (seo.tags.length > 0 || seo.metaDescription || seo.slug)) ||
     (attributes && (attributes.weight || attributes.dimensions || attributes.brand || attributes.ean));
@@ -399,8 +409,8 @@ export async function processAiEnrichmentJob(
        suggested_name, name_justification,
        suggested_tags, suggested_meta_description, suggested_slug,
        suggested_weight, suggested_dimensions, suggested_brand, suggested_ean,
-       attributes_justification, model, status
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending')
+       attributes_justification, model, suggested_short_description, status
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending')
      RETURNING id::text AS id`,
     [
       productId,
@@ -418,6 +428,7 @@ export async function processAiEnrichmentJob(
       attributes?.ean ?? null,
       attributes?.justification ?? null,
       env.GEMINI_MODEL,
+      suggestedShortDescription,
     ]
   );
   return { suggested: true, suggestionId: inserted.rows[0]?.id ?? null };

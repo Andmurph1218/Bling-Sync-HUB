@@ -46,7 +46,10 @@ export interface BlingStoreCategory {
 /** Campos neutros que o HUB pode gravar no cadastro do ERP. */
 export interface ErpProductUpdateInput {
   title?: string;
+  /** Descrição rica (HTML) → `descricaoComplementar`. */
   description?: string;
+  /** Descrição curta (texto puro) → `descricaoCurta`. */
+  shortDescription?: string;
   ncm?: string;
   /** 'A' ativo / 'I' inativo no Bling. Só vai quando o admin pede explicitamente. */
   status?: 'A' | 'I';
@@ -585,6 +588,7 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
     const body: Record<string, unknown> = {};
     if (data.title?.trim()) body.nome = data.title.trim();
     if (data.description?.trim()) body.descricaoComplementar = data.description;
+    if (data.shortDescription?.trim()) body.descricaoCurta = data.shortDescription.trim();
     if (data.ncm?.trim()) body.tributacao = { ncm: data.ncm.replace(/\D/g, '').slice(0, 8) };
     if (data.status === 'A' || data.status === 'I') body.situacao = data.status;
     if (typeof data.weight === 'number' && data.weight > 0) body.pesoLiquido = data.weight / 1000;
@@ -773,6 +777,7 @@ export class BlingErpConnector implements ErpConnector {
     const hasField =
       data.title?.trim() ||
       data.description?.trim() ||
+      data.shortDescription?.trim() ||
       data.ncm?.trim() ||
       data.status ||
       (data.weight ?? 0) > 0 ||

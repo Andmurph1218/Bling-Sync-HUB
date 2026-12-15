@@ -39,6 +39,15 @@ describe('updateProductData — primeira escrita do HUB no ERP', () => {
     }]);
   });
 
+  it('descrição curta vai em descricaoCurta (texto puro) e a rica em descricaoComplementar', async () => {
+    const reader = new ScriptedReader(() => ({ status: 200, data: {} }));
+    await new BlingErpConnector(reader).updateProductData('77', { description: '<p>Rica</p>', shortDescription: '  Curta em texto puro  ' });
+    expect(reader.calls[0].body).toEqual({ descricaoComplementar: '<p>Rica</p>', descricaoCurta: 'Curta em texto puro' });
+    const onlyShort = new ScriptedReader(() => ({ status: 200, data: {} }));
+    await new BlingErpConnector(onlyShort).updateProductData('77', { shortDescription: 'Só a curta' });
+    expect(onlyShort.calls[0].body).toEqual({ descricaoCurta: 'Só a curta' });
+  });
+
   it('omite do PATCH os campos não informados', async () => {
     const reader = new ScriptedReader(() => ({ status: 200, data: {} }));
     const connector = new BlingErpConnector(reader);
@@ -176,6 +185,9 @@ describe('fila e rotas de enriquecimento por IA', () => {
   const cookies = new Map<string, string>();
   const previousErp = process.env.ACTIVE_ERP;
   const erpCalls: Array<{ erpId: string; data: unknown }> = [];
+  /** Produto como o Bling devolve no GET (descricaoCurta atual). */
+  const erpProducts = new Map<string, { descricaoCurta?: string }>();
+  const erpReads: string[] = [];
   let erpError: Error | null = null;
 
   const fakeService = {
@@ -214,6 +226,10 @@ describe('fila e rotas de enriquecimento por IA', () => {
       updateProductData: async (erpId: string, data: { title?: string; description?: string; ncm?: string }) => {
         if (erpError) throw erpError;
         erpCalls.push({ erpId, data });
+      },
+      pullCatalogProduct: async (erpId: string) => {
+        erpReads.push(erpId);
+        return erpProducts.get(erpId) ?? { descricaoCurta: '' };
       },
     } as unknown as ErpConnector));
     for (const role of ['admin', 'operator'] as const) {
@@ -262,6 +278,12 @@ describe('fila e rotas de enriquecimento por IA', () => {
       suggested_description: '<p>Descrição rica</p>',
       status: 'pending',
     });
+    // A curta (descricaoCurta, texto puro) sai junto, recortada da rica.
+    const short = await query<{ suggested_short_description: string }>(
+      `SELECT s.suggested_short_description FROM master_products mp
+       JOIN ai_enrichment_suggestions s ON s.product_id = mp.id WHERE mp.erp_id = '910'`
+    );
+    expect(short.rows[0]?.suggested_short_description).toBe('Protetor. Descrição rica');
     // Segunda execução não duplica a sugestão pendente.
     const again = await processAiEnrichmentJob(productId, fakeService as never);
     expect(again.suggested).toBe(false);
@@ -276,7 +298,7 @@ describe('fila e rotas de enriquecimento por IA', () => {
     await query(
       `UPDATE master_products
        SET keywords = '{dps,protetor}', meta_description = 'Protetor contra surtos com especificação completa',
-           seo_slug = 'protetor-dps-150v'
+           seo_slug = 'protetor-dps-150v', short_description = 'Protetor contra surtos DPS 150V para quadros elétricos.'
        WHERE id = $1`,
       [productId]
     );
@@ -489,6 +511,96 @@ describe('fila e rotas de enriquecimento por IA', () => {
     // O caminho antigo continua servindo o mesmo arquivo.
     const legacy = await request(app).get('/api/admin/catalog/empty-variation-parents.csv').set('Cookie', cookies.get('operator')!);
     expect(legacy.text).toBe(csv.text);
+  });
+
+  describe('descrição curta (descricaoCurta)', () => {
+    async function approvedWithDescription(erpId: string, sku: string, html: string): Promise<{ productId: string; suggestionId: string }> {
+      const productId = await insertProduct({ erpId, sku, name: `Produto ${sku}` });
+      const inserted = await query<{ id: string }>(
+        `INSERT INTO ai_enrichment_suggestions (product_id, suggested_description, status, bling_sync_status)
+         VALUES ($1, $2, 'approved', 'resent') RETURNING id::text AS id`,
+        [productId, html]
+      );
+      return { productId, suggestionId: inserted.rows[0].id };
+    }
+
+    async function shortStatus(erpId: string): Promise<{ bling_short_sync_status: string | null; suggested_short_description: string | null }> {
+      const rows = await query<{ bling_short_sync_status: string | null; suggested_short_description: string | null }>(
+        `SELECT s.bling_short_sync_status, s.suggested_short_description
+         FROM master_products mp JOIN ai_enrichment_suggestions s ON s.product_id = mp.id WHERE mp.erp_id = $1`,
+        [erpId]
+      );
+      return rows.rows[0]!;
+    }
+
+    it('aprovar envia descricaoCurta só quando o produto não tem nenhuma', async () => {
+      const withShort = await insertProduct({ erpId: '940', sku: 'CUR-1', name: 'Com curta' });
+      await query(`UPDATE master_products SET short_description = 'Curta do cadastro original' WHERE id = $1`, [withShort]);
+      const kept = await query<{ id: string }>(
+        `INSERT INTO ai_enrichment_suggestions (product_id, suggested_description, suggested_short_description, status)
+         VALUES ($1, '<p>Rica 940</p>', 'Curta sugerida 940 para o produto', 'pending') RETURNING id::text AS id`,
+        [withShort]
+      );
+      expect((await request(app).post(`/api/admin/ai/suggestions/${kept.rows[0].id}/approve`).set('Cookie', cookies.get('admin')!)).status).toBe(200);
+      expect(erpCalls[erpCalls.length - 1]).toEqual({ erpId: '940', data: { description: '<p>Rica 940</p>' } });
+      expect((await shortStatus('940')).bling_short_sync_status).toBe('kept');
+
+      const without = await insertProduct({ erpId: '941', sku: 'CUR-2', name: 'Sem curta' });
+      const sent = await query<{ id: string }>(
+        `INSERT INTO ai_enrichment_suggestions (product_id, suggested_description, suggested_short_description, status)
+         VALUES ($1, '<p>Rica 941</p>', 'Curta sugerida 941 para o produto', 'pending') RETURNING id::text AS id`,
+        [without]
+      );
+      expect((await request(app).post(`/api/admin/ai/suggestions/${sent.rows[0].id}/approve`).set('Cookie', cookies.get('admin')!)).status).toBe(200);
+      expect(erpCalls[erpCalls.length - 1]).toEqual({
+        erpId: '941',
+        data: { description: '<p>Rica 941</p>', shortDescription: 'Curta sugerida 941 para o produto' },
+      });
+      const mirror = await query<{ short_description: string }>(`SELECT short_description FROM master_products WHERE erp_id = '941'`);
+      expect(mirror.rows[0]?.short_description).toBe('Curta sugerida 941 para o produto');
+    });
+
+    it('reenvio da curta: grava só onde o Bling está vazio; curta existente é mantida', async () => {
+      const html = (n: number) => `<p>Disjuntor bipolar ${n} com proteção contra sobrecarga para quadros residenciais.</p><ul><li>Bipolar</li></ul>`;
+      // 1) Snapshot já tem curta → mantida sem chamar o Bling.
+      const a = await approvedWithDescription('950', 'RSC-1', html(950));
+      await query(`UPDATE master_products SET last_bling_snapshot = '{"descricaoCurta":"Curta no snapshot"}'::jsonb WHERE id = $1`, [a.productId]);
+      // 2) Bling (GET) já tem curta → mantida e espelhada; sem PATCH.
+      const b = await approvedWithDescription('951', 'RSC-2', html(951));
+      erpProducts.set('951', { descricaoCurta: 'Curta escrita no Bling' });
+      // 3) Vazio no Bling → PATCH só com descricaoCurta.
+      const c = await approvedWithDescription('952', 'RSC-3', html(952));
+      const expected = 'Disjuntor bipolar 952 com proteção contra sobrecarga para quadros residenciais. Bipolar.';
+
+      expect((await request(app).post('/api/admin/ai/resend-short-descriptions').set('Cookie', cookies.get('admin')!).send({})).status).toBe(400);
+      const callsBefore = erpCalls.length;
+      const readsBefore = erpReads.length;
+      const res = await request(app)
+        .post('/api/admin/ai/resend-short-descriptions')
+        .set('Cookie', cookies.get('admin')!)
+        .send({ ids: [a.suggestionId, b.suggestionId, c.suggestionId] });
+      expect(res.status).toBe(202);
+      expect(res.body.queued).toBe(3);
+
+      expect([...erpReads.slice(readsBefore)].sort()).toEqual(['951', '952']);
+      expect(erpCalls.slice(callsBefore)).toEqual([{ erpId: '952', data: { shortDescription: expected } }]);
+      expect((await shortStatus('950')).bling_short_sync_status).toBe('kept');
+      expect((await shortStatus('951')).bling_short_sync_status).toBe('kept');
+      expect(await shortStatus('952')).toMatchObject({ bling_short_sync_status: 'sent', suggested_short_description: expected });
+      const mirrored = await query<{ erp_id: string; short_description: string }>(
+        `SELECT erp_id, short_description FROM master_products WHERE erp_id IN ('951', '952') ORDER BY erp_id`
+      );
+      expect(mirrored.rows.map((row) => row.short_description)).toEqual(['Curta escrita no Bling', expected]);
+      const status = await request(app).get(`/api/admin/ai/approval-status?batchId=${res.body.batchId}`).set('Cookie', cookies.get('admin')!);
+      expect(status.body).toMatchObject({ total: 3, succeeded: 1, skipped: 2, failed: 0 });
+
+      // Idempotente: nada pendente para esses três.
+      const again = await request(app)
+        .post('/api/admin/ai/resend-short-descriptions')
+        .set('Cookie', cookies.get('admin')!)
+        .send({ ids: [a.suggestionId, b.suggestionId, c.suggestionId] });
+      expect(again.body.queued).toBe(0);
+    });
   });
 
   it('aprovar espelha peso em kg e dimensões em cm (sugestão vem em g e mm)', async () => {

@@ -48,6 +48,7 @@ import * as m046 from './migrations/1729080000046_ai-suggestion-bling-sync.js';
 import * as m047 from './migrations/1729080000047_ai-resend-rejected-local.js';
 import * as m048 from './migrations/1729080000048_seo-push-batches.js';
 import * as m049 from './migrations/1729080000049_seo-overwrite-log.js';
+import * as m050 from './migrations/1729080000050_ai-short-description.js';
 
 export interface MigrationStep {
   id: number;
@@ -106,6 +107,7 @@ export const ALL_MIGRATIONS: MigrationStep[] = [
   { id: 47, name: '1729080000047_ai-resend-rejected-local', upSql: m047.UP_SQL, downSql: m047.DOWN_SQL },
   { id: 48, name: '1729080000048_seo-push-batches', upSql: m048.UP_SQL, downSql: m048.DOWN_SQL },
   { id: 49, name: '1729080000049_seo-overwrite-log', upSql: m049.UP_SQL, downSql: m049.DOWN_SQL },
+  { id: 50, name: '1729080000050_ai-short-description', upSql: m050.UP_SQL, downSql: m050.DOWN_SQL },
 ];
 
 /**

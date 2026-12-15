@@ -3,7 +3,7 @@ import { Redis } from 'ioredis';
 import { env } from '../config/env.js';
 import { query, withTransaction } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
-import { approveSuggestion, resendDescription } from '../services/ai-approval.service.js';
+import { approveSuggestion, resendDescription, resendShortDescription } from '../services/ai-approval.service.js';
 
 export const AI_APPROVAL_QUEUE_NAME = 'ai-approval-queue';
 /** 3 PATCHes/s no Bling — a mesma cota das leituras (bling:rate_limit). */
@@ -14,13 +14,21 @@ const ENQUEUE_CHUNK = 50;
 
 /** Lote de reenvio de descrição (tab do lote = 'resend'). */
 export const RESEND_TAB = 'resend';
+/** Lote de reenvio da descrição curta (descricaoCurta). */
+export const RESEND_SHORT_TAB = 'resend_short';
+
+type ApprovalMode = 'approve' | 'resend' | 'short';
+
+function modeForTab(tab: string | null): ApprovalMode {
+  return tab === RESEND_TAB ? 'resend' : tab === RESEND_SHORT_TAB ? 'short' : 'approve';
+}
 
 interface AiApprovalJob {
   batchId: string;
   suggestionId: string;
   reviewerId: string | null;
-  /** 'resend' = só descricaoComplementar de sugestão já aprovada. */
-  mode?: 'approve' | 'resend';
+  /** 'resend' = só descricaoComplementar; 'short' = só descricaoCurta (sugestão já aprovada). */
+  mode?: ApprovalMode;
 }
 
 let queue: Queue<AiApprovalJob> | null = null;
@@ -44,31 +52,38 @@ export function getAiApprovalQueue(): Queue<AiApprovalJob> {
  */
 export async function processApprovalItem(job: AiApprovalJob): Promise<{ ok: boolean; error: string | null }> {
   let error: string | null = null;
+  let detail: string | null = null;
+  let skipped = false;
   try {
     if (job.mode === 'resend') await resendDescription(job.suggestionId);
-    else await approveSuggestion(job.suggestionId, job.reviewerId);
+    else if (job.mode === 'short') {
+      const outcome = await resendShortDescription(job.suggestionId);
+      skipped = outcome.result === 'kept';
+      detail = outcome.detail;
+    } else await approveSuggestion(job.suggestionId, job.reviewerId);
   } catch (cause) {
     error = cause instanceof Error ? cause.message : String(cause);
   }
-  const status = error ? 'failed' : 'succeeded';
+  const status = error ? 'failed' : skipped ? 'skipped' : 'succeeded';
   await withTransaction(async (client) => {
     const item = await client.query<{ status: string }>(
       `UPDATE ai_approval_batch_items
-       SET status = $3, error = $4, processed_at = now()
+       SET status = $3, error = $4, detail = $5, processed_at = now()
        WHERE batch_id = $1 AND suggestion_id = $2 AND status = 'queued'
        RETURNING status`,
-      [job.batchId, job.suggestionId, status, error]
+      [job.batchId, job.suggestionId, status, error, detail]
     );
     if (!item.rows[0]) return; // já processado — idempotente
     await client.query(
       `UPDATE ai_approval_batches
        SET processed = processed + 1,
            succeeded = succeeded + $2,
-           failed = failed + $3,
+           skipped = skipped + $3,
+           failed = failed + $4,
            status = CASE WHEN processed + 1 >= total THEN 'done' ELSE status END,
            finished_at = CASE WHEN processed + 1 >= total THEN now() ELSE finished_at END
        WHERE id = $1`,
-      [job.batchId, error ? 0 : 1, error ? 1 : 0]
+      [job.batchId, status === 'succeeded' ? 1 : 0, status === 'skipped' ? 1 : 0, status === 'failed' ? 1 : 0]
     );
   });
   return { ok: !error, error };
@@ -116,6 +131,42 @@ export async function enqueueResendBatch(
   options: { ids?: string[]; limit?: number },
   reviewerId: string | null
 ): Promise<{ batchId: string; queued: number; skipped: number }> {
+  return enqueueApprovedBatch(
+    `s.bling_sync_status = 'needs_resend'
+       AND s.suggested_description IS NOT NULL AND trim(s.suggested_description) <> ''`,
+    RESEND_TAB,
+    'resend',
+    options,
+    reviewerId
+  );
+}
+
+/**
+ * Lote de reenvio da descrição curta: sugestões aprovadas com descrição rica e
+ * curta ainda não tratada (`bling_short_sync_status` vazio). Cada item lê o
+ * produto antes e só grava `descricaoCurta` quando o Bling não tem nenhuma.
+ */
+export async function enqueueShortResendBatch(
+  options: { ids?: string[]; limit?: number },
+  reviewerId: string | null
+): Promise<{ batchId: string; queued: number; skipped: number }> {
+  return enqueueApprovedBatch(
+    `s.bling_short_sync_status IS NULL
+       AND s.suggested_description IS NOT NULL AND trim(s.suggested_description) <> ''`,
+    RESEND_SHORT_TAB,
+    'short',
+    options,
+    reviewerId
+  );
+}
+
+async function enqueueApprovedBatch(
+  where: string,
+  tab: string,
+  mode: ApprovalMode,
+  options: { ids?: string[]; limit?: number },
+  reviewerId: string | null
+): Promise<{ batchId: string; queued: number; skipped: number }> {
   const params: unknown[] = [];
   let filter = '';
   if (options.ids?.length) {
@@ -126,8 +177,7 @@ export async function enqueueResendBatch(
   const rows = await query<{ id: string }>(
     `SELECT s.id::text AS id
      FROM ai_enrichment_suggestions s
-     WHERE s.status = 'approved' AND s.bling_sync_status = 'needs_resend'
-       AND s.suggested_description IS NOT NULL AND trim(s.suggested_description) <> ''
+     WHERE s.status = 'approved' AND ${where}
        ${filter}
      ORDER BY s.reviewed_at
      LIMIT $${params.length}`,
@@ -147,7 +197,7 @@ export async function enqueueResendBatch(
   }
   const pending = candidates.filter((id) => !lockedIds.has(id));
   const requested = options.ids?.length ?? candidates.length;
-  return createBatch(pending, requested - pending.length, RESEND_TAB, reviewerId, 'resend');
+  return createBatch(pending, requested - pending.length, tab, reviewerId, mode);
 }
 
 async function createBatch(
@@ -155,7 +205,7 @@ async function createBatch(
   skipped: number,
   tab: string | null,
   reviewerId: string | null,
-  mode: 'approve' | 'resend'
+  mode: ApprovalMode
 ): Promise<{ batchId: string; queued: number; skipped: number }> {
   const batch = await query<{ id: string }>(
     `INSERT INTO ai_approval_batches (tab, total, created_by)
@@ -225,7 +275,7 @@ export async function requeueOrphanApprovalItems(): Promise<number> {
     batchId: row.batch_id,
     suggestionId: row.suggestion_id,
     reviewerId: row.created_by,
-    mode: row.tab === RESEND_TAB ? 'resend' : 'approve',
+    mode: modeForTab(row.tab),
   })));
   return rows.rows.length;
 }
@@ -233,16 +283,16 @@ export async function requeueOrphanApprovalItems(): Promise<number> {
 /** Status do lote para o polling da UI; inclui as últimas falhas com SKU. */
 export async function getApprovalBatchStatus(batchId?: string): Promise<{
   id: string; running: boolean; total: number; processed: number;
-  succeeded: number; failed: number;
+  succeeded: number; skipped: number; failed: number;
   errors: Array<{ suggestionId: string; sku: string | null; error: string }>;
 } | null> {
   const batch = await query<{
-    id: string; status: string; total: number; processed: number; succeeded: number; failed: number;
+    id: string; status: string; total: number; processed: number; succeeded: number; skipped: number; failed: number;
   }>(
     batchId
-      ? `SELECT id::text AS id, status, total, processed, succeeded, failed
+      ? `SELECT id::text AS id, status, total, processed, succeeded, skipped, failed
          FROM ai_approval_batches WHERE id = $1`
-      : `SELECT id::text AS id, status, total, processed, succeeded, failed
+      : `SELECT id::text AS id, status, total, processed, succeeded, skipped, failed
          FROM ai_approval_batches WHERE COALESCE(tab, '') NOT IN ('seo_nuvemshop', 'seo_rollback') ORDER BY created_at DESC LIMIT 1`,
     batchId ? [batchId] : []
   );
@@ -264,6 +314,7 @@ export async function getApprovalBatchStatus(batchId?: string): Promise<{
     total: row.total,
     processed: row.processed,
     succeeded: row.succeeded,
+    skipped: row.skipped,
     failed: row.failed,
     errors: errors.rows.map((item) => ({ suggestionId: item.suggestion_id, sku: item.sku, error: item.error })),
   };

@@ -5,7 +5,7 @@ import { loadConnectors } from '../connectors/load.js';
 import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
 import { enqueueAiTestBatch, enqueueDedupScan, enqueueFragileScan, enqueueUsefulBatch, getAiQueue } from '../queues/ai-enrichment-worker.js';
-import { enqueueApprovalBatch, enqueueResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
+import { enqueueApprovalBatch, enqueueResendBatch, enqueueShortResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
 import { approveSuggestion, brokenFormatReason, EMPTY_COMPOSITION_MESSAGE } from '../services/ai-approval.service.js';
 import { runDuplicateScan } from '../services/duplicate-detector.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
@@ -31,7 +31,7 @@ aiEnrichmentRouter.post('/api/admin/ai/enrich-test-batch', admin, async (_req: R
 
 /** Predicados das abas do painel — espelham hasTabContent() do frontend. */
 const TAB_FILTERS: Record<string, string> = {
-  fiscal: `(s.suggested_ncm IS NOT NULL OR COALESCE(trim(s.suggested_description), '') <> '')`,
+  fiscal: `(s.suggested_ncm IS NOT NULL OR COALESCE(trim(s.suggested_description), '') <> '' OR COALESCE(trim(s.suggested_short_description), '') <> '')`,
   seo: `(s.suggested_tags IS NOT NULL
          OR COALESCE(trim(s.suggested_meta_description), '') <> ''
          OR COALESCE(trim(s.suggested_slug), '') <> '')`,
@@ -86,7 +86,8 @@ aiEnrichmentRouter.get('/api/admin/ai/suggestions', reader, async (req: Request,
       query<SuggestionRow>(
         `SELECT s.id::text AS id, s.product_id::text AS product_id, mp.erp_id,
                 mp.name AS product_name, mp.erp_sku AS product_sku,
-                s.suggested_ncm, s.ncm_justification, s.suggested_description,
+                s.suggested_ncm, s.ncm_justification, s.suggested_description, s.suggested_short_description,
+                mp.short_description AS current_short_description,
                 s.suggested_name, s.name_justification,
                 s.suggested_tags, s.suggested_meta_description, s.suggested_slug,
                 s.suggested_weight, s.suggested_dimensions, s.suggested_brand, s.suggested_ean,
@@ -188,6 +189,50 @@ aiEnrichmentRouter.post('/api/admin/ai/resend-descriptions', admin, async (req: 
       return;
     }
     const result = await enqueueResendBatch(body.data, req.user?.id ?? null);
+    res.status(202).json({ accepted: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** Quantas aprovadas ainda não tiveram a descrição curta tratada e o resultado das tratadas. */
+aiEnrichmentRouter.get('/api/admin/ai/resend-short-descriptions', reader, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rows = await query<{ pending: number; sent: number; kept: number; rejected: number }>(
+      `SELECT count(*) FILTER (WHERE bling_short_sync_status IS NULL)::int AS pending,
+              count(*) FILTER (WHERE bling_short_sync_status = 'sent')::int AS sent,
+              count(*) FILTER (WHERE bling_short_sync_status = 'kept')::int AS kept,
+              count(*) FILTER (WHERE bling_short_sync_status = 'rejected_local')::int AS rejected
+       FROM ai_enrichment_suggestions
+       WHERE status = 'approved' AND suggested_description IS NOT NULL AND trim(suggested_description) <> ''`
+    );
+    const row = rows.rows[0];
+    res.json({ pending: row?.pending ?? 0, sent: row?.sent ?? 0, kept: row?.kept ?? 0, rejectedLocal: row?.rejected ?? 0 });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * Reenvio da descricaoCurta (texto puro) para sugestões já aprovadas, pela
+ * ai-approval-queue (3 req/s). Nunca sobrescreve curta existente: lê o produto
+ * no Bling antes e só grava quando está vazia. Exige `ids` ou `limit`. 202.
+ */
+aiEnrichmentRouter.post('/api/admin/ai/resend-short-descriptions', admin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = z.object({
+      ids: z.array(z.string().uuid()).min(1).max(20_000).optional(),
+      limit: z.number().int().min(1).max(20_000).optional(),
+    }).safeParse(req.body ?? {});
+    if (!body.success) {
+      res.status(400).json({ error: 'invalid_payload', message: 'Envie ids (uuid) ou um limit entre 1 e 20.000.' });
+      return;
+    }
+    if (!body.data.ids && !body.data.limit) {
+      res.status(400).json({ error: 'limit_required', message: 'Informe ids ou limit — o reenvio em massa exige um teto explícito.' });
+      return;
+    }
+    const result = await enqueueShortResendBatch(body.data, req.user?.id ?? null);
     res.status(202).json({ accepted: true, ...result });
   } catch (error) {
     next(error);

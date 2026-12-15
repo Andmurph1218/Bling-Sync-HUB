@@ -7,7 +7,8 @@ O HUB lê do Bling e escreve de volta só o que a API v3 aceita. Este documento 
 | Dado do HUB | Campo no Bling | Observação |
 | --- | --- | --- |
 | Nome padronizado | `nome` | Aplicado |
-| Descrição | `descricaoComplementar` | O sync lê o mesmo campo |
+| Descrição rica (HTML) | `descricaoComplementar` | O sync lê o mesmo campo |
+| Descrição curta (texto puro, até 500) | `descricaoCurta` | Só quando o produto não tem curta; nunca sobrescreve. A integração nativa Bling → Nuvemshop usa a curta como descrição principal, e Shopee/Americanas exigem a curta |
 | NCM | `tributacao.ncm` | Aplicado |
 | Marca | `marca` | Aplicado |
 | Peso (g no HUB) | `pesoLiquido` (kg) | Espelho local em kg |

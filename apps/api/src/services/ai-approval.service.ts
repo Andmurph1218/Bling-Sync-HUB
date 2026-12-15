@@ -1,6 +1,7 @@
 import { loadConnectors } from '../connectors/load.js';
 import { activeErpConnector } from '../connectors/strategy/factory.js';
 import { query, withTransaction } from '../db/pool.js';
+import { deriveShortDescription } from './short-description.js';
 
 export interface SuggestionRow {
   id: string;
@@ -11,6 +12,7 @@ export interface SuggestionRow {
   suggested_ncm: string | null;
   ncm_justification: string | null;
   suggested_description: string | null;
+  suggested_short_description?: string | null;
   suggested_name: string | null;
   name_justification: string | null;
   suggested_tags: string[] | string | null;
@@ -25,6 +27,10 @@ export interface SuggestionRow {
   status: string;
   created_at: string;
   bling_sync_status?: string | null;
+  bling_short_sync_status?: string | null;
+  /** descricaoCurta atual: espelho local e snapshot do Bling. */
+  current_short_description?: string | null;
+  snapshot_short_description?: string | null;
   erp_format?: string | null;
   erp_variations?: unknown;
   erp_structure?: unknown;
@@ -73,6 +79,23 @@ export function mmToCm(mm: number): number {
   return Math.round(mm) / 10;
 }
 
+/**
+ * Curta a enviar: a sugerida (ou o recorte da descrição rica aprovada), mas só
+ * quando o produto não tem `descricaoCurta` — nem no espelho nem no snapshot do
+ * Bling. Curta existente é conteúdo do ERP e nunca é sobrescrita.
+ */
+function hasShortInErp(suggestion: SuggestionRow): boolean {
+  return Boolean(suggestion.current_short_description?.trim() || suggestion.snapshot_short_description?.trim());
+}
+
+function shortToFill(suggestion: SuggestionRow): string | null {
+  if (hasShortInErp(suggestion)) return null;
+  return (
+    suggestion.suggested_short_description?.trim() ||
+    deriveShortDescription(suggestion.suggested_description, suggestion.suggested_name ?? suggestion.product_name)
+  );
+}
+
 async function writableErp() {
   await loadConnectors();
   const erp = activeErpConnector();
@@ -86,12 +109,14 @@ export async function findSuggestion(id: string): Promise<SuggestionRow | null> 
   const rows = await query<SuggestionRow>(
     `SELECT s.id::text AS id, s.product_id::text AS product_id, mp.erp_id,
             mp.name AS product_name, mp.erp_sku AS product_sku,
-            s.suggested_ncm, s.ncm_justification, s.suggested_description,
+            s.suggested_ncm, s.ncm_justification, s.suggested_description, s.suggested_short_description,
             s.suggested_name, s.name_justification,
             s.suggested_tags, s.suggested_meta_description, s.suggested_slug,
             s.suggested_weight, s.suggested_dimensions, s.suggested_brand, s.suggested_ean,
             s.attributes_justification,
-            s.model, s.status, s.created_at, s.bling_sync_status,
+            s.model, s.status, s.created_at, s.bling_sync_status, s.bling_short_sync_status,
+            mp.short_description AS current_short_description,
+            mp.last_bling_snapshot->>'descricaoCurta' AS snapshot_short_description,
             mp.last_bling_snapshot->>'formato' AS erp_format,
             mp.last_bling_snapshot->'variacoes' AS erp_variations,
             mp.last_bling_snapshot->'estrutura' AS erp_structure
@@ -119,9 +144,11 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
     typeof suggestion.suggested_tags === 'string'
       ? (JSON.parse(suggestion.suggested_tags) as string[])
       : suggestion.suggested_tags;
+  const shortDescription = shortToFill(suggestion);
   const hasContent =
     suggestion.suggested_ncm ||
     suggestion.suggested_description?.trim() ||
+    shortDescription ||
     suggestion.suggested_name?.trim() ||
     (tags?.length ?? 0) > 0 ||
     suggestion.suggested_meta_description?.trim() ||
@@ -140,6 +167,7 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
   await erp.updateProductData!(suggestion.erp_id, {
     ncm: suggestion.suggested_ncm ?? undefined,
     description: suggestion.suggested_description ?? undefined,
+    shortDescription: shortDescription ?? undefined,
     title: suggestion.suggested_name ?? undefined,
     weight: suggestion.suggested_weight ?? undefined,
     dimensions: suggestion.suggested_dimensions ?? undefined,
@@ -160,6 +188,19 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
          SET ncm = $2, ncm_status = 'valid', ncm_validated_at = now(), ncm_validated_by = $3, updated_at = now()
          WHERE id = $1`,
         [suggestion.product_id, suggestion.suggested_ncm, reviewerId]
+      );
+    }
+    await client.query(
+      `UPDATE ai_enrichment_suggestions
+       SET suggested_short_description = COALESCE($2, suggested_short_description),
+           bling_short_sync_status = $3, bling_short_synced_at = now()
+       WHERE id = $1`,
+      [id, shortDescription, shortDescription ? 'sent' : hasShortInErp(suggestion) ? 'kept' : null]
+    );
+    if (shortDescription) {
+      await client.query(
+        `UPDATE master_products SET short_description = $2, updated_at = now() WHERE id = $1`,
+        [suggestion.product_id, shortDescription]
       );
     }
     if (suggestion.suggested_description?.trim()) {
@@ -269,4 +310,65 @@ export async function resendDescription(id: string): Promise<{ id: string; resen
     [id]
   );
   return { id, resent: true };
+}
+
+export type ShortResendOutcome = { result: 'sent' | 'kept'; detail: string };
+
+/**
+ * Reenvio da `descricaoCurta` para sugestões já aprovadas (a descrição rica foi
+ * para `descricaoComplementar`, a curta ficou vazia). Nunca sobrescreve:
+ * - snapshot/espelho com curta → 'kept' sem chamar o Bling;
+ * - senão lê o produto no Bling (GET pelo limitador); se já tem curta → 'kept'
+ *   e o espelho local passa a refletir o Bling;
+ * - só então PATCH com `descricaoCurta` (recorte da descrição rica que o operador
+ *   aprovou, ou a curta sugerida) → 'sent'.
+ * Formato quebrado (V sem variações / E sem componentes) → 'rejected_local'.
+ */
+export async function resendShortDescription(id: string): Promise<ShortResendOutcome> {
+  const suggestion = await findSuggestion(id);
+  if (!suggestion) throw Object.assign(new Error('Sugestão não encontrada.'), { statusCode: 404 });
+  if (suggestion.status !== 'approved' || suggestion.bling_short_sync_status) {
+    throw Object.assign(new Error('A sugestão não está pendente de descrição curta.'), { statusCode: 409 });
+  }
+  const mark = (status: string, short: string | null = null) =>
+    query(
+      `UPDATE ai_enrichment_suggestions
+       SET bling_short_sync_status = $2, bling_short_synced_at = now(),
+           suggested_short_description = COALESCE($3, suggested_short_description)
+       WHERE id = $1 AND bling_short_sync_status IS NULL`,
+      [id, status, short]
+    );
+
+  if (hasShortInErp(suggestion)) {
+    await mark('kept');
+    return { result: 'kept', detail: 'O cadastro já tem descrição curta; mantida.' };
+  }
+  try {
+    assertWritableInErp(suggestion);
+  } catch (error) {
+    await mark('rejected_local');
+    throw error;
+  }
+  const short =
+    suggestion.suggested_short_description?.trim() ||
+    deriveShortDescription(suggestion.suggested_description, suggestion.suggested_name ?? suggestion.product_name);
+  if (!short) throw Object.assign(new Error('Sem texto para a descrição curta.'), { statusCode: 422 });
+
+  const erp = await writableErp();
+  const current = (await erp.pullCatalogProduct(suggestion.erp_id)) as { descricaoCurta?: string | null } | null;
+  const existing = current?.descricaoCurta?.trim();
+  if (existing) {
+    await query(`UPDATE master_products SET short_description = $2 WHERE id = $1`, [suggestion.product_id, existing]);
+    await mark('kept');
+    return { result: 'kept', detail: 'O Bling já tem descrição curta; mantida.' };
+  }
+  try {
+    await erp.updateProductData!(suggestion.erp_id, { shortDescription: short });
+  } catch (error) {
+    if (error instanceof Error && BROKEN_FORMAT_ERROR.test(error.message)) await mark('rejected_local');
+    throw error;
+  }
+  await mark('sent', short);
+  await query(`UPDATE master_products SET short_description = $2, updated_at = now() WHERE id = $1`, [suggestion.product_id, short]);
+  return { result: 'sent', detail: `descricaoCurta enviada (${short.length} caracteres).` };
 }

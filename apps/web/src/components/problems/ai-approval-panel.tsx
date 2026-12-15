@@ -13,6 +13,10 @@ export interface AiSuggestion {
   suggested_ncm: string | null;
   ncm_justification: string | null;
   suggested_description: string | null;
+  /** descricaoCurta sugerida (texto puro). */
+  suggested_short_description?: string | null;
+  /** descricaoCurta que o produto já tem — nunca é sobrescrita. */
+  current_short_description?: string | null;
   suggested_name: string | null;
   name_justification: string | null;
   suggested_tags: string[] | string | null;
@@ -396,10 +400,28 @@ export function AiApprovalPanel({
                 </div>
               )}
 
+              {tab === 'fiscal' && (item.suggested_short_description || item.current_short_description) && (
+                <div className="mt-2 rounded-lg border border-border-color bg-bg-base px-3 py-2 text-xs">
+                  <p className="font-semibold text-text-primary">
+                    Descrição curta (Bling: descricaoCurta, texto puro)
+                  </p>
+                  {item.current_short_description?.trim() ? (
+                    <p className="mt-1 text-text-muted">
+                      O produto já tem descrição curta e ela é mantida: {item.current_short_description}
+                    </p>
+                  ) : (
+                    <p className="mt-1 whitespace-pre-line text-text-muted">
+                      {item.suggested_short_description}
+                      <span className="ml-1 tabular-nums">({item.suggested_short_description?.length ?? 0} caracteres)</span>
+                    </p>
+                  )}
+                </div>
+              )}
+
               {tab === 'fiscal' && item.suggested_description && (
                 <details className="mt-2 rounded-lg border border-border-color bg-bg-base px-3 py-2">
                   <summary className="cursor-pointer text-xs font-semibold text-text-primary">
-                    Descrição sugerida
+                    Descrição completa (Bling: descricaoComplementar, HTML)
                   </summary>
                   <div
                     className="prose-sm mt-2 text-xs text-text-muted [&_li]:ml-4 [&_li]:list-disc"
