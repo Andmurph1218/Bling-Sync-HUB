@@ -15,6 +15,7 @@ import {
   usageAlerts,
 } from '../services/gemini-usage.service.js';
 import {
+  BatchInProgressError,
   createMemoryBatchJobStore,
   GeminiBatchClient,
   pollEnrichmentBatches,
@@ -181,5 +182,87 @@ describe('Batch API do Gemini', () => {
     expect(await store.list()).toEqual([]);
     const usage = await getUsage();
     expect(usage).toMatchObject({ batchInput: 1000, batchOutput: 110, input: 0 });
+  });
+
+  function readyDeps(client: GeminiBatchClient, fallback: string[][] = []) {
+    const store = createMemoryBatchJobStore();
+    return {
+      store,
+      fallback,
+      deps: {
+        client,
+        store,
+        loadContext: async (id: string): Promise<EnrichmentContext> => ({
+          kind: 'ready',
+          product: { id, name: id } as Extract<EnrichmentContext, { kind: 'ready' }>['product'],
+          input: input(id),
+        }),
+        persist: async () => ({ suggested: true }),
+        fallback: async (ids: string[]) => {
+          fallback.push(ids);
+        },
+      },
+    };
+  }
+
+  it('guard: 2 envios seguidos sem conclusão → o segundo é rejeitado (409); o polling libera o próximo', async () => {
+    mutableEnv.AI_DAILY_CALL_LIMIT = 100;
+    let state = 'JOB_STATE_RUNNING';
+    let created = 0;
+    const client: GeminiBatchClient = {
+      create: async () => `batches/job-${(created += 1)}`,
+      get: async () => ({ state, responses: [] }),
+    };
+    const { deps } = readyDeps(client);
+
+    await submitEnrichmentBatch(['a1', 'a2'], deps);
+    const second = await submitEnrichmentBatch(['b1', 'b2'], deps).catch((error: unknown) => error);
+    expect(second).toBeInstanceOf(BatchInProgressError);
+    expect((second as BatchInProgressError).statusCode).toBe(409);
+    expect((second as Error).message).toBe('Já existe um batch em andamento. Aguarde a conclusão antes de enviar outro.');
+    expect(created).toBe(1);
+    expect((await getUsage()).calls).toBe(2);
+
+    state = 'JOB_STATE_SUCCEEDED';
+    await pollEnrichmentBatches(deps);
+    await expect(submitEnrichmentBatch(['b1', 'b2'], deps)).resolves.toMatchObject({ jobs: ['batches/job-2'] });
+  });
+
+  it('fallback: Batch API recusa o envio → tier normal, reserva devolvida, log e aviso do dia', async () => {
+    mutableEnv.AI_DAILY_CALL_LIMIT = 100;
+    const client: GeminiBatchClient = {
+      create: async () => { throw new Error('400 batch not supported'); },
+      get: async () => ({ state: 'JOB_STATE_RUNNING', responses: [] }),
+    };
+    const { deps, fallback, store } = readyDeps(client);
+    const errorSpy = vi.spyOn(logger, 'error');
+    try {
+      const result = await submitEnrichmentBatch(['f1', 'f2', 'f3'], deps);
+      expect(result).toMatchObject({ submitted: 0, jobs: [], fallback: 3 });
+      expect(fallback).toEqual([['f1', 'f2', 'f3']]);
+      expect(await store.list()).toEqual([]);
+      expect((await getUsage()).calls).toBe(0);
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Batch API falhou, usando tier normal (50% mais caro). Verifique o AI Studio.',
+        expect.objectContaining({ reason: '400 batch not supported', products: 3 })
+      );
+      expect((await usageAlerts()).batchFallback).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('fallback: job termina FAILED/EXPIRED no polling → produtos vão para o tier normal', async () => {
+    mutableEnv.AI_DAILY_CALL_LIMIT = 100;
+    const client: GeminiBatchClient = {
+      create: async () => 'batches/expira',
+      get: async () => ({ state: 'JOB_STATE_EXPIRED', responses: [] }),
+    };
+    const { deps, fallback, store } = readyDeps(client);
+    await submitEnrichmentBatch(['e1', 'e2'], deps);
+    expect(await pollEnrichmentBatches(deps)).toMatchObject({ failed: 1 });
+    expect(fallback).toEqual([['e1', 'e2']]);
+    expect(await store.list()).toEqual([]);
+    expect((await usageAlerts()).batchFallback).toBe(true);
   });
 });

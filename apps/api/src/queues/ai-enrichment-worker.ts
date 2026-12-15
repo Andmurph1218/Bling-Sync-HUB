@@ -13,6 +13,7 @@ import { EnrichmentField, EnrichmentInput, ProductEnrichment } from '../services
 import { GeminiDailyCapError, GeminiUsageUnavailableError } from '../services/gemini-usage.service.js';
 import {
   BatchDeps,
+  BatchInProgressError,
   pollEnrichmentBatches,
   startGeminiBatchPoller,
   submitEnrichmentBatch,
@@ -140,18 +141,32 @@ export function setGeminiBatchDepsForTests(deps: Partial<BatchDeps> | null): voi
 }
 
 function batchDeps(): BatchDeps {
-  return { loadContext: loadEnrichmentContext, persist: persistEnrichment, ...(batchDepsOverride ?? {}) };
+  return {
+    loadContext: loadEnrichmentContext,
+    persist: persistEnrichment,
+    fallback: enqueueInChunks,
+    ...(batchDepsOverride ?? {}),
+  };
 }
 
 /**
  * Enfileira até `AI_BATCH_SIZE` candidatos. Acima de AI_BATCH_API_MIN, vai
  * pela Batch API (metade do preço); senão, 1 job síncrono por produto.
  */
-export async function enqueueAiTestBatch(): Promise<{ accepted: true; queued: number; mode: 'sync' | 'batch'; batchJobs?: string[] }> {
+export async function enqueueAiTestBatch(): Promise<{
+  accepted: true; queued: number; mode: 'sync' | 'batch'; batchJobs?: string[]; fallback?: number;
+}> {
   const productIds = await selectAiEnrichmentCandidates(env.AI_BATCH_SIZE);
   if (productIds.length > env.AI_BATCH_API_MIN) {
+    // Lança BatchInProgressError (409) se o batch anterior ainda não concluiu.
     const result = await submitEnrichmentBatch(productIds, batchDeps());
-    return { accepted: true, queued: result.submitted, mode: 'batch', batchJobs: result.jobs };
+    return {
+      accepted: true,
+      queued: result.submitted + result.fallback,
+      mode: 'batch',
+      batchJobs: result.jobs,
+      fallback: result.fallback,
+    };
   }
   await enqueueInChunks(productIds);
   return { accepted: true, queued: productIds.length, mode: 'sync' };
@@ -611,8 +626,14 @@ export function startAiEnrichmentWorker(): Worker<AiEnrichJob> {
 
 async function runAiJob(job: Job<AiEnrichJob>): Promise<void> {
   if (job.name === 'auto-enrich') {
-    const result = await enqueueAiTestBatch();
-    logger.info('ia enriquecimento diário disparado', { jobId: job.id, queued: result.queued });
+    try {
+      const result = await enqueueAiTestBatch();
+      logger.info('ia enriquecimento diário disparado', { jobId: job.id, queued: result.queued, mode: result.mode });
+    } catch (error) {
+      if (!(error instanceof BatchInProgressError)) throw error;
+      // Um batch por vez: o ciclo do cron é pulado, sem falha nem carta morta.
+      logger.info('ia enriquecimento diário pulado: batch anterior em andamento', { jobs: error.jobs });
+    }
     return;
   }
   if (job.name === 'dedup' && job.data.alertId) {

@@ -50,6 +50,7 @@ function memoryStore(): UsageStore {
     setOnce: async (key) => {
       if (once.has(key)) return false;
       once.add(key);
+      data.set(key, 1);
       return true;
     },
     expire: async () => undefined,
@@ -111,7 +112,7 @@ export function nextPacificMidnight(now = new Date()): Date {
   return new Date(Math.floor(probe.getTime() / 60_000) * 60_000);
 }
 
-function key(day: string, field: Field | 'alert80' | 'anomaly'): string {
+function key(day: string, field: Field | 'alert80' | 'anomaly' | 'batch_fallback'): string {
   return `gemini:day:${day}:${field}`;
 }
 
@@ -227,6 +228,11 @@ export async function recordGeminiUsage(usage: TokenUsage, options: { batch?: bo
   });
 }
 
+/** Marca que hoje a Batch API falhou e o pipeline caiu para o tier normal (aviso na Home). */
+export async function markBatchFallback(_reason: string, now = new Date()): Promise<void> {
+  await store().setOnce(key(pacificDay(now), 'batch_fallback'), RETENTION_SECONDS);
+}
+
 export interface UsageAlerts {
   pctCalls: number;
   pctTokens: number;
@@ -234,6 +240,8 @@ export interface UsageAlerts {
   capReached: boolean;
   anomaly: boolean;
   average7dBrl: number;
+  /** A Batch API falhou hoje e produtos foram pelo tier normal (sem desconto). */
+  batchFallback: boolean;
 }
 
 async function history(days: number, today: string): Promise<DailyUsage[]> {
@@ -248,6 +256,7 @@ async function history(days: number, today: string): Promise<DailyUsage[]> {
 export async function usageAlerts(day = pacificDay()): Promise<UsageAlerts & { today: DailyUsage; last7: DailyUsage[] }> {
   const today = await readDay(day);
   const last7 = await history(7, day);
+  const [fallbackFlag] = await store().getMany([key(day, 'batch_fallback')]);
   const withCost = last7.filter((item) => item.costBrl > 0);
   const average7dBrl = withCost.length ? Math.round((withCost.reduce((sum, item) => sum + item.costBrl, 0) / withCost.length) * 100) / 100 : 0;
   const pctCalls = env.AI_DAILY_CALL_LIMIT > 0 ? Math.round((today.calls / env.AI_DAILY_CALL_LIMIT) * 100) : 100;
@@ -261,6 +270,7 @@ export async function usageAlerts(day = pacificDay()): Promise<UsageAlerts & { t
     capReached: today.calls >= env.AI_DAILY_CALL_LIMIT || today.tokens >= env.AI_DAILY_TOKEN_LIMIT,
     anomaly: average7dBrl > 0 && today.costBrl > 2 * average7dBrl,
     average7dBrl,
+    batchFallback: Boolean(fallbackFlag),
   };
 }
 

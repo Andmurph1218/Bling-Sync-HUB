@@ -17,6 +17,7 @@ import { enqueueApprovalBatch, enqueueResendBatch, enqueueShortResendBatch, getA
 import { approveSuggestion, brokenFormatReason, EMPTY_COMPOSITION_MESSAGE } from '../services/ai-approval.service.js';
 import { runDuplicateScan } from '../services/duplicate-detector.service.js';
 import { GeminiUsageUnavailableError, nextPacificMidnight, usageAlerts } from '../services/gemini-usage.service.js';
+import { BatchInProgressError } from '../services/gemini-batch.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
 
 export const aiEnrichmentRouter = Router();
@@ -34,6 +35,10 @@ aiEnrichmentRouter.post('/api/admin/ai/enrich-test-batch', admin, async (_req: R
     const result = await enqueueAiTestBatch();
     res.status(202).json(result);
   } catch (error) {
+    if (error instanceof BatchInProgressError) {
+      res.status(409).json({ error: 'batch_in_progress', message: error.message, jobs: error.jobs });
+      return;
+    }
     next(error);
   }
 });
@@ -371,6 +376,7 @@ aiEnrichmentRouter.get('/api/admin/ai/usage', reader, async (_req: Request, res:
       near: alerts.near,
       capReached: alerts.capReached,
       anomaly: alerts.anomaly,
+      batchFallback: alerts.batchFallback,
       average7dBrl: alerts.average7dBrl,
       last7: alerts.last7.map((day) => ({ day: day.day, calls: day.calls, costBrl: day.costBrl })),
       resumeAt: alerts.capReached ? nextPacificMidnight().toISOString() : null,
@@ -443,6 +449,10 @@ aiEnrichmentRouter.post('/api/admin/ai/enrich-batch-catalog', admin, async (_req
   try {
     res.status(202).json(await enqueueAiTestBatch());
   } catch (error) {
+    if (error instanceof BatchInProgressError) {
+      res.status(409).json({ error: 'batch_in_progress', message: error.message, jobs: error.jobs });
+      return;
+    }
     next(error);
   }
 });

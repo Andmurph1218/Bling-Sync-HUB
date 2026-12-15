@@ -4,7 +4,7 @@ import { logger } from '../lib/logger.js';
 import { exclusiveWork } from '../lib/shared-work.js';
 import { buildEnrichmentPrompt, parseEnrichmentResponse } from './gemini-product-enrichment.js';
 import { tokenUsageOf, GeminiUsageMetadata } from './gemini-enrichment.service.js';
-import { recordGeminiUsage, remainingGeminiCalls, reserveGeminiCalls, TokenUsage } from './gemini-usage.service.js';
+import { markBatchFallback, recordGeminiUsage, remainingGeminiCalls, reserveGeminiCalls, TokenUsage } from './gemini-usage.service.js';
 import type { EnrichmentContext } from '../queues/ai-enrichment-worker.js';
 
 /**
@@ -18,6 +18,18 @@ import type { EnrichmentContext } from '../queues/ai-enrichment-worker.js';
 export const BATCH_CHUNK = 500;
 const POLL_INTERVAL_MS = 60 * 60 * 1000;
 const FINAL_FAILED = new Set(['JOB_STATE_FAILED', 'JOB_STATE_CANCELLED', 'JOB_STATE_EXPIRED']);
+
+export const BATCH_IN_PROGRESS_MESSAGE = 'Já existe um batch em andamento. Aguarde a conclusão antes de enviar outro.';
+export const BATCH_FALLBACK_MESSAGE = 'Batch API falhou, usando tier normal (50% mais caro). Verifique o AI Studio.';
+
+/** Um batch por vez: o próximo só sai depois que o polling conclui o anterior. */
+export class BatchInProgressError extends Error {
+  readonly statusCode = 409;
+  constructor(readonly jobs: string[]) {
+    super(BATCH_IN_PROGRESS_MESSAGE);
+    this.name = 'BatchInProgressError';
+  }
+}
 
 export interface BatchResponse {
   text: string | null;
@@ -134,6 +146,17 @@ export interface BatchDeps {
     product: Extract<EnrichmentContext, { kind: 'ready' }>['product'],
     enrichment: ReturnType<typeof parseEnrichmentResponse>
   ) => Promise<{ suggested: boolean }>;
+  /** Tier normal (1 job síncrono por produto) quando a Batch API falha. */
+  fallback?: (productIds: string[]) => Promise<void>;
+}
+
+/** Batch API falhou: produtos vão para o tier normal, com log e aviso do dia para a Home. */
+async function fallBackToSync(productIds: string[], deps: BatchDeps, reason: string, job?: string): Promise<number> {
+  logger.error(BATCH_FALLBACK_MESSAGE, { reason, job, products: productIds.length });
+  await markBatchFallback(reason).catch(() => undefined);
+  if (!deps.fallback || productIds.length === 0) return 0;
+  await deps.fallback(productIds);
+  return productIds.length;
 }
 
 /**
@@ -143,9 +166,11 @@ export interface BatchDeps {
 export async function submitEnrichmentBatch(
   productIds: string[],
   deps: BatchDeps
-): Promise<{ submitted: number; jobs: string[]; skipped: number }> {
+): Promise<{ submitted: number; jobs: string[]; skipped: number; fallback: number }> {
   const client = deps.client ?? new SdkGeminiBatchClient();
   const store = deps.store ?? redisJobStore();
+  const active = await store.list();
+  if (active.length > 0) throw new BatchInProgressError(active.map((job) => job.name));
   const ready: Array<{ productId: string; prompt: string }> = [];
   for (const productId of productIds) {
     const context = await deps.loadContext(productId);
@@ -153,18 +178,30 @@ export async function submitEnrichmentBatch(
   }
   const allowed = Math.min(ready.length, await remainingGeminiCalls());
   const jobs: string[] = [];
+  let fallback = 0;
+  let sent = 0;
   for (let start = 0; start < allowed; start += BATCH_CHUNK) {
     const chunk = ready.slice(start, Math.min(start + BATCH_CHUNK, allowed));
     await reserveGeminiCalls(chunk.length);
-    const name = await client.create(chunk.map((item) => item.prompt), `hub-enrich-${new Date().toISOString()}`);
+    let name: string;
+    try {
+      name = await client.create(chunk.map((item) => item.prompt), `hub-enrich-${new Date().toISOString()}`);
+    } catch (error) {
+      // Nada foi aceito: devolve a reserva; o resto do lote vai pelo tier normal.
+      await recordGeminiUsage({}, { calls: -chunk.length }).catch(() => undefined);
+      const rest = ready.slice(start, allowed).map((item) => item.productId);
+      fallback = await fallBackToSync(rest, deps, error instanceof Error ? error.message : String(error));
+      break;
+    }
     await store.save({ name, productIds: chunk.map((item) => item.productId), createdAt: new Date().toISOString() });
     jobs.push(name);
+    sent += chunk.length;
     logger.info('Gemini Batch API: lote enviado', { job: name, products: chunk.length });
   }
   if (allowed < ready.length) {
     logger.warn('Gemini Batch API: lote cortado pelo hard cap diário', { requested: ready.length, sent: allowed });
   }
-  return { submitted: allowed, jobs, skipped: productIds.length - allowed };
+  return { submitted: sent, jobs, skipped: productIds.length - allowed, fallback };
 }
 
 /** Verifica os jobs pendentes; os concluídos viram sugestões e saem do Redis. */
@@ -200,6 +237,7 @@ export async function pollEnrichmentBatches(deps: BatchDeps): Promise<{ complete
       await recordGeminiUsage({}, { calls: -job.productIds.length }).catch(() => undefined);
       summary.failed += 1;
       logger.error('Gemini Batch API: lote terminou sem resultado', { job: job.name, state: status.state });
+      await fallBackToSync(job.productIds, deps, status.state, job.name);
     } else {
       summary.pending += 1;
     }

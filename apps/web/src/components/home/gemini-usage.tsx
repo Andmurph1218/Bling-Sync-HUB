@@ -15,6 +15,8 @@ export interface GeminiUsage {
   near: boolean;
   capReached: boolean;
   anomaly: boolean;
+  /** A Batch API falhou hoje e o pipeline caiu para o tier normal (sem desconto). */
+  batchFallback?: boolean;
   average7dBrl: number;
   resumeAt: string | null;
   autoEnrich: boolean;
@@ -36,6 +38,12 @@ export function geminiUsageAlert(usage: GeminiUsage): { title: string; body: str
       body: 'O enriquecimento por IA está pausado e volta à meia-noite (horário do Pacífico).',
     };
   }
+  if (usage.batchFallback) {
+    return {
+      title: 'Batch API falhou, usando tier normal (50% mais caro). Verifique o AI Studio.',
+      body: 'Os produtos do lote seguiram pelas chamadas normais do Gemini, sem o desconto da Batch API.',
+    };
+  }
   if (usage.anomaly) {
     return {
       title: 'Gemini: custo acima do normal',
@@ -50,7 +58,7 @@ export function geminiUsageAlert(usage: GeminiUsage): { title: string; body: str
 
 /** Consumo do Gemini hoje contra o hard cap. Fica dentro do card de IA da Home. */
 export function GeminiUsageLine({ usage }: { usage: GeminiUsage }) {
-  const alert = usage.capReached || usage.near || usage.anomaly;
+  const alert = usage.capReached || usage.near || usage.anomaly || usage.batchFallback;
   const pct = Math.min(100, Math.max(usage.pctCalls, usage.pctTokens));
   return (
     <div role="group" className="mt-4 border-t border-border-color pt-3 text-xs text-text-muted" aria-label="Consumo do Gemini hoje">
@@ -65,6 +73,7 @@ export function GeminiUsageLine({ usage }: { usage: GeminiUsage }) {
         Limite: {formatCount(usage.limits.calls)} chamadas / {compactTokens(usage.limits.tokens)} tokens ({pct}%)
         {usage.capReached && ' · pausado até a meia-noite (Pacífico)'}
         {!usage.autoEnrich && ' · enriquecimento automático desligado'}
+        {usage.batchFallback && ' · Batch API falhou hoje (tier normal)'}
       </p>
     </div>
   );
