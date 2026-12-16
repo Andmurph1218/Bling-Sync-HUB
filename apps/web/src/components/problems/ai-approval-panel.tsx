@@ -275,7 +275,7 @@ export function AiApprovalPanel({
   if (data && grandTotal === 0 && items.length === 0) {
     return (
       <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
-        Nenhuma sugestão de IA pendente. Use o botão "Enriquecer com IA" para gerar um lote.
+        Nenhuma sugestão de IA pendente. Gere um lote em Processamento em Background → Rotinas agendadas → Enriquecimento IA diário → "Rodar agora".
       </p>
     );
   }

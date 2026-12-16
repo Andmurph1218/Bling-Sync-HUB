@@ -295,20 +295,6 @@ export function SaneamentoPanel({
     }
   };
 
-  /** Lote em escala: produtos sem NCM ou sem descrição, até AI_BATCH_SIZE (500). */
-  const enrichCatalog = async () => {
-    if (!window.confirm('O Gemini processará 500 produtos. O custo estimado é de ~US$ 0,05. Tempo estimado: 20 minutos. Iniciar?')) return;
-    setBulkBusy('catalog');
-    try {
-      const result = await apiFetch<{ queued: number }>('/api/admin/ai/enrich-batch-catalog', { method: 'POST' });
-      onNotice(`${result.queued.toLocaleString('pt-BR')} produto(s) enfileirados para enriquecimento. Acompanhe em Aprovação IA.`);
-    } catch {
-      onNotice('Não foi possível iniciar o enriquecimento em massa.');
-    } finally {
-      setBulkBusy(null);
-    }
-  };
-
   /** Botão de topo: enfileira os 'useful' para enriquecimento (só sugestões, nada vai ao Bling). */
   const enrichUseful = async () => {
     const count = data.fragile.filter((item) => item.ai_verdict === 'useful').length;
@@ -399,20 +385,6 @@ export function SaneamentoPanel({
           <ScanSearch className="h-3.5 w-3.5" />
           Escanear cadastros frágeis
         </button>
-        <div className="flex flex-col gap-0.5">
-          <button
-            type="button"
-            onClick={() => void enrichCatalog()}
-            disabled={bulkBusy !== null}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-          >
-            {bulkBusy === 'catalog' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-            Iniciar Enriquecimento em Massa (500)
-          </button>
-          <p className="text-[10px] leading-tight text-text-muted">
-            O Gemini processará 500 produtos. Custo ~US$ 0,05 · ~20 minutos.
-          </p>
-        </div>
         {isAdmin && (
           <label className="ml-auto inline-flex items-center gap-1.5 text-xs text-text-muted">
             <input

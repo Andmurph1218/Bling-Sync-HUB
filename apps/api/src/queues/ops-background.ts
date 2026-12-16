@@ -81,6 +81,15 @@ export interface OpsBackground {
   sync: OpsSync | null;
   failedTotal: number;
   aiBatchSize: number;
+  aiEnrich: {
+    batchSize: number;
+    priceInputUsdPerMTok: number;
+    priceOutputUsdPerMTok: number;
+    usdBrl: number;
+    dailyCallLimit: number;
+    dailyTokenLimit: number;
+    batchApiMin: number;
+  };
 }
 
 interface JobLike {
@@ -331,6 +340,15 @@ export async function collectOpsBackground(
     sync,
     failedTotal,
     aiBatchSize: env.AI_BATCH_SIZE,
+    aiEnrich: {
+      batchSize: env.AI_BATCH_SIZE,
+      priceInputUsdPerMTok: env.AI_PRICE_INPUT_USD_PER_MTOK,
+      priceOutputUsdPerMTok: env.AI_PRICE_OUTPUT_USD_PER_MTOK,
+      usdBrl: env.AI_USD_BRL,
+      dailyCallLimit: env.AI_DAILY_CALL_LIMIT,
+      dailyTokenLimit: env.AI_DAILY_TOKEN_LIMIT,
+      batchApiMin: env.AI_BATCH_API_MIN,
+    },
   };
 }
 

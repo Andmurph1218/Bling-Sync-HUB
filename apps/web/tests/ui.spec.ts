@@ -143,6 +143,7 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
     else if (path === '/api/ops/background') data = {
       queues: [], runningBatches: [], recentBatches: [],
       crons: [], sync: null, failedTotal: 0, aiBatchSize: 200,
+      aiEnrich: { batchSize: 200, priceInputUsdPerMTok: 0.41, priceOutputUsdPerMTok: 1.64, usdBrl: 5.5, dailyCallLimit: 3000, dailyTokenLimit: 5000000, batchApiMin: 100 },
     };
     else if (path === '/api/dead-letters/dismiss-queue') data = { dismissed: 3, failedJobsRemoved: 44 };
     else if (path === '/api/dead-letters/replay-queue') data = { replayed: 3, results: [] };
@@ -218,7 +219,7 @@ for (const theme of ['light', 'dark'] as const) {
       const categoryHelp = page.getByText(/11 de 170 categorias vinculadas/);
       await expect(categoryHelp).toContainText('Multiloja do Bling');
       await expect(categoryHelp).toContainText('159 pendentes');
-      await expect(page.getByRole('region', { name: 'Ações recomendadas' }).getByRole('button', { name: /Enriquecer com IA/ })).toBeVisible();
+      await expect(page.getByRole('button', { name: /Enriquecer com IA/ })).toHaveCount(0);
 
       await expect(page.locator('html')).toHaveClass(theme === 'dark' ? /dark/ : /light/);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -417,29 +418,40 @@ test('movimento reduzido: barras instantâneas e toast responsivo', async ({ pag
   await page.screenshot({ path: 'test-results/toast-mobile.png', fullPage: true });
 });
 
-test('dashboard: ações por teclado — modal de IA confirma com Enter, Escape devolve o foco', async ({ page }) => {
+test('processamento: Rodar agora do enriquecimento abre modal com lote, tempo e custo — Enter confirma, Escape devolve o foco', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await fixtures(page, 'dark');
-  await page.goto(base);
-  const trigger = page.getByRole('region', { name: 'Ações recomendadas' }).getByRole('button', { name: /Enriquecer com IA/ });
+  await page.route('**/api/ops/background', (route) => route.fulfill({ json: {
+    queues: [], runningBatches: [], recentBatches: [], sync: null, failedTotal: 0, aiBatchSize: 500,
+    aiEnrich: { batchSize: 500, priceInputUsdPerMTok: 0.41, priceOutputUsdPerMTok: 1.64, usdBrl: 5.5, dailyCallLimit: 3000, dailyTokenLimit: 5000000, batchApiMin: 100 },
+    crons: [
+      { id: 'auto-enrich', label: 'Enriquecimento IA diário (03:00 e 12:00)', enabled: true, schedule: '0 3,12 * * *', nextRunAt: null, disabledReason: null },
+      { id: 'dedup', label: 'Detector de duplicidades', enabled: true, schedule: 'a cada 6h', nextRunAt: null, disabledReason: null },
+    ],
+  } }));
+  await page.route('**/api/admin/ai/usage', (route) => route.fulfill({ json: {
+    calls: 10, tokens: 50000, limits: { calls: 3000, tokens: 5000000 }, capReached: false,
+  } }));
+  await page.goto(`${base}/processamento`);
+
+  const section = page.locator('section[aria-label="Rotinas agendadas"]');
+  const trigger = section.getByRole('button', { name: 'Rodar agora' }).first();
   await trigger.focus();
   await page.keyboard.press('Enter');
-  const dialog = page.getByRole('dialog', { name: 'Enriquecer com IA' });
+  const dialog = page.getByRole('dialog', { name: /Enriquecimento IA diário/ });
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText('~US$ 1,50');
+  await expect(dialog).toContainText('até 500 produtos');
+  await expect(dialog).toContainText('R$');
+  await expect(dialog).toContainText('Batch API');
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await expect(trigger).toBeFocused();
 
   await trigger.click();
   const enqueue = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/ai/enrich-batch-catalog' && req.method() === 'POST');
-  await page.getByRole('button', { name: 'Confirmar e iniciar', exact: true }).click();
+  await page.getByRole('button', { name: 'Confirmar e Disparar', exact: true }).click();
   await enqueue;
-  await expect(page.locator('[data-sonner-toast]').filter({ hasText: '5.000 produtos enviados para a IA' })).toBeVisible();
-
-  const cta = page.getByRole('region', { name: 'Go-Live' }).getByRole('link', { name: 'Aprovar sugestões (2.608)' });
-  await cta.focus();
-  await expect(cta).toBeFocused();
+  await expect(page.getByRole('status').filter({ hasText: 'Execução manual disparada' })).toBeVisible();
 });
 
 for (const theme of ['light', 'dark'] as const) {
@@ -568,18 +580,11 @@ test('catálogo filtros: links legados de completude continuam filtráveis e lim
   await expect(page).not.toHaveURL(/sku=/);
 });
 
-test('problemas: lote de IA envia 5.000 produtos e painel aprova e rejeita sugestões', async ({ page }) => {
+test('problemas: painel de Aprovação IA aprova e rejeita sugestões', async ({ page }) => {
   await fixtures(page, 'light');
-  await page.goto(`${base}/problemas`);
+  await page.goto(`${base}/problemas?filtro=aprovacao-ia`);
 
-  const enqueue = page.waitForRequest((req) => new URL(req.url()).pathname === '/api/admin/ai/enrich-batch-catalog' && req.method() === 'POST');
-  await page.getByRole('button', { name: 'Enriquecer com IA (Lote 5000)', exact: true }).click();
-  await expect(page.getByRole('dialog')).toBeVisible();
-  await expect(page.getByText(/US\$ 1,50/)).toBeVisible();
-  await page.getByRole('button', { name: 'Confirmar e Iniciar', exact: true }).click();
-  await enqueue;
-  await expect(page.getByRole('status').filter({ hasText: '5.000 produtos enviados para a IA' })).toBeVisible();
-
+  await expect(page.getByRole('button', { name: /Enriquecer com IA/ })).toHaveCount(0);
   await expect(page.getByText('NCM sugerido:')).toBeVisible();
   await expect(page.getByText('85362000')).toBeVisible();
   await expect(page.getByText('Protetor contra surtos elétricos')).toBeVisible();

@@ -3,7 +3,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { AlertTriangle, Archive, Download, RefreshCw, RotateCw, Sparkles } from 'lucide-react';
+import { AlertTriangle, Archive, Download, RefreshCw, RotateCw } from 'lucide-react';
 import { API_BASE_URL, apiFetch } from '../../utils/api-client';
 import { BrandLogo } from '../../components/brand-logo';
 import { useCurrentRole } from '../../components/app-shell';
@@ -161,8 +161,6 @@ export default function ProblemasPage() {
   const [queues, setQueues] = useState<QueueObservability | null>(null);
   const [queueAction, setQueueAction] = useState<string | null>(null);
   const [, setAiPending] = useState<number>(0);
-  const [aiBusy, setAiBusy] = useState(false);
-  const [aiConfirmOpen, setAiConfirmOpen] = useState(false);
   const [aiQueue, setAiQueue] = useState<{ waiting: number; active: number; failed: number } | null>(null);
   const [failedJobs, setFailedJobs] = useState<{ count: number; queues: number }>({ count: 0, queues: 0 });
 
@@ -220,15 +218,6 @@ export default function ProblemasPage() {
     if (sku || file) setImportFilter({ sku: sku ?? '', file: file ?? '' });
     void load();
   }, [load]);
-
-  /** Troca de aba também espelha ?filtro= na URL (deep link da sidebar). */
-  const selectFilter = useCallback((next: Filter) => {
-    setFilter(next);
-    const params = new URLSearchParams(window.location.search);
-    if (next === 'todos') params.delete('filtro');
-    else params.set('filtro', next);
-    window.history.replaceState(null, '', `${window.location.pathname}${params.size > 0 ? `?${params.toString()}` : ''}`);
-  }, []);
 
   useEffect(() => {
     if (!batch || batch.status === 'done' || batch.status === 'failed') return;
@@ -416,24 +405,6 @@ export default function ProblemasPage() {
     return () => clearInterval(timer);
   }, [pollAiQueue]);
 
-  const startAiBatch = async () => {
-    setAiConfirmOpen(false);
-    setAiBusy(true);
-    setNotice(null);
-    try {
-      const result = await apiFetch<{ accepted: true; queued: number }>('/api/admin/ai/enrich-batch-catalog', { method: 'POST' });
-      setNotice(
-        `${result.queued.toLocaleString('pt-BR')} produtos enviados para a IA (NCM, descrição, SEO, nome e atributos).`
-      );
-      selectFilter('aprovacao-ia');
-      void pollAiQueue();
-    } catch {
-      setNotice('Não foi possível enviar o lote para a IA.');
-    } finally {
-      setAiBusy(false);
-    }
-  };
-
   const batchDone = batch?.status === 'done' || batch?.status === 'failed';
 
   return (
@@ -449,17 +420,6 @@ export default function ProblemasPage() {
           </p>
         </div>
         <div className="flex items-center gap-2 self-start lg:self-auto">
-          {canSyncErp && (
-            <button
-              type="button"
-              onClick={() => setAiConfirmOpen(true)}
-              disabled={aiBusy}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
-            >
-              <Sparkles className={`h-3.5 w-3.5 ${aiBusy ? 'animate-pulse' : ''}`} />
-              Enriquecer com IA (Lote 5000)
-            </button>
-          )}
           <button
             type="button"
             onClick={() => void load()}
@@ -752,48 +712,6 @@ export default function ProblemasPage() {
       )}
 
       {drawer && <ProblemLogDrawer itemId={drawer.itemId} group={drawer.group} onClose={() => setDrawer(null)} />}
-      {aiConfirmOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="ai-batch-modal-title">
-          <div className="w-full max-w-md rounded-2xl border border-border-color bg-bg-surface p-6 shadow-xl">
-            <h2 id="ai-batch-modal-title" className="text-lg font-bold text-text-primary">
-              Iniciar Enriquecimento em Massa
-            </h2>
-            <ul className="mt-4 space-y-2 text-sm text-text-muted">
-              <li>
-                <span className="font-semibold text-text-primary">Até 5.000 produtos</span> serão processados
-                (NCM, descrição, SEO, nome padronizado e atributos).
-              </li>
-              <li>
-                Custo estimado: <span className="font-semibold text-text-primary">~US$ 1,50</span>
-                {' '}(5.000 × ~4 chamadas × US$ 0,00007).
-              </li>
-              <li>
-                Tempo estimado: <span className="font-semibold text-text-primary">~2 a 4 horas</span>
-                {' '}(worker a 5 jobs/s; depende do throughput do Gemini).
-              </li>
-              <li>Nada é gravado no Bling automaticamente — cada sugestão exige aprovação humana.</li>
-            </ul>
-            <div className="mt-6 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setAiConfirmOpen(false)}
-                className="rounded-lg border border-border-color px-4 py-2 text-xs font-semibold text-text-primary"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={() => void startAiBatch()}
-                disabled={aiBusy}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                Confirmar e Iniciar
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </main>
   );
 }

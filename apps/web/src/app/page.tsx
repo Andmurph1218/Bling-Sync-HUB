@@ -26,7 +26,6 @@ import { useCurrentRole } from '../components/app-shell';
 import { BrandLogo } from '../components/brand-logo';
 import { Button } from '../components/ui/button';
 import { MetricValue } from '../components/ui/metric-value';
-import { MountedOverlay } from '../components/ui/overlay';
 import {
   activityView,
   CoverageFunnel,
@@ -172,8 +171,6 @@ export default function HomePage() {
   const [syncStarting, setSyncStarting] = useState(false);
   const [reconciling, setReconciling] = useState(false);
   const [erpEnriching, setErpEnriching] = useState(false);
-  const [aiConfirmOpen, setAiConfirmOpen] = useState(false);
-  const [aiStarting, setAiStarting] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [aiBacklog, setAiBacklog] = useState<AiBacklog | null>(null);
   const [geminiUsage, setGeminiUsage] = useState<GeminiUsage | null>(null);
@@ -261,19 +258,6 @@ export default function HomePage() {
       toast('warning', 'Não foi possível copiar dados do ERP');
     } finally {
       setErpEnriching(false);
-    }
-  };
-
-  const startAiBatch = async () => {
-    setAiStarting(true);
-    try {
-      const result = await apiFetch<{ queued: number }>('/api/admin/ai/enrich-batch-catalog', { method: 'POST' });
-      toast('success', `${formatCount(result.queued)} produtos enviados para a IA`, 'As sugestões aparecem em Aprovação IA; nada vai ao Bling sem aprovação.');
-      setAiBacklog(await apiFetch<AiBacklog>('/api/ai/backlog').catch(() => aiBacklog));
-    } catch {
-      toast('warning', 'Não foi possível enviar o lote para a IA');
-    } finally {
-      setAiStarting(false);
     }
   };
 
@@ -540,15 +524,6 @@ export default function HomePage() {
             }
           >
             <div className="space-y-3">
-              {isAdmin && (
-                <ActionRow
-                  icon={Sparkles}
-                  label="Enriquecer com IA"
-                  hint="Lote de 5.000 · NCM, descrição, SEO, nome e atributos"
-                  busy={aiStarting}
-                  onClick={() => setAiConfirmOpen(true)}
-                />
-              )}
               <ActionRow
                 icon={ListChecks}
                 label="Revisar aprovação IA"
@@ -627,35 +602,6 @@ export default function HomePage() {
           </DashCard>
         )}
       </div>
-
-      {aiConfirmOpen && (
-        <MountedOverlay label="Enriquecer com IA" onDismiss={() => setAiConfirmOpen(false)} className="max-w-md p-6">
-          {(close) => (
-            <div>
-              <h2 className="text-base font-semibold text-text-primary">Enriquecer 5.000 produtos com IA</h2>
-              <p className="mt-2 text-sm text-text-muted">
-                Gera sugestões de NCM, descrição, SEO, nome e atributos para os produtos mais relevantes. Nada vai ao Bling sem a sua aprovação.
-              </p>
-              <dl className="mt-4 grid grid-cols-2 gap-3 text-sm">
-                <div className="rounded-lg border border-border-color/60 px-3 py-2 dark:border-white/[0.08]">
-                  <dt className="text-xs text-text-muted">Custo estimado</dt>
-                  <dd className="font-semibold tabular-nums text-text-primary">~US$ 1,50</dd>
-                </div>
-                <div className="rounded-lg border border-border-color/60 px-3 py-2 dark:border-white/[0.08]">
-                  <dt className="text-xs text-text-muted">Tempo estimado</dt>
-                  <dd className="font-semibold text-text-primary">2 a 4 horas</dd>
-                </div>
-              </dl>
-              <div className="mt-6 flex justify-end gap-2">
-                <Button onClick={close}>Cancelar</Button>
-                <Button variant="primary" onClick={() => { close(); void startAiBatch(); }}>
-                  Confirmar e iniciar
-                </Button>
-              </div>
-            </div>
-          )}
-        </MountedOverlay>
-      )}
 
       <Toaster toasts={toasts} onDismiss={(id) => setToasts((current) => current.filter((item) => item.id !== id))} />
     </main>

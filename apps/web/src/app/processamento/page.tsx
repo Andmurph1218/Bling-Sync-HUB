@@ -4,6 +4,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { ChevronDown, Play, RefreshCw, RotateCw, Trash2 } from 'lucide-react';
 import { apiFetch } from '../../utils/api-client';
 import { useCurrentRole } from '../../components/app-shell';
+import { MountedOverlay } from '../../components/ui/overlay';
+import { Button } from '../../components/ui/button';
 
 interface OpsQueueJob {
   id?: string;
@@ -65,6 +67,22 @@ interface OpsBackground {
   } | null;
   failedTotal: number;
   aiBatchSize: number;
+  aiEnrich: {
+    batchSize: number;
+    priceInputUsdPerMTok: number;
+    priceOutputUsdPerMTok: number;
+    usdBrl: number;
+    dailyCallLimit: number;
+    dailyTokenLimit: number;
+    batchApiMin: number;
+  };
+}
+
+interface AiUsage {
+  calls: number;
+  tokens: number;
+  limits: { calls: number; tokens: number };
+  capReached: boolean;
 }
 
 const JOB_STATE_LABEL: Record<string, string> = {
@@ -116,6 +134,8 @@ export default function ProcessamentoPage() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirmCron, setConfirmCron] = useState<OpsCron | null>(null);
+  const [aiUsage, setAiUsage] = useState<AiUsage | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -145,6 +165,14 @@ export default function ProcessamentoPage() {
       setNotice('Ação não concluída — verifique a fila.');
     } finally {
       setBusy(null);
+    }
+  }
+
+  function askRunNow(cron: OpsCron) {
+    setAiUsage(null);
+    setConfirmCron(cron);
+    if (cron.id === 'auto-enrich') {
+      apiFetch<AiUsage>('/api/admin/ai/usage').then(setAiUsage).catch(() => setAiUsage(null));
     }
   }
 
@@ -291,7 +319,7 @@ export default function ProcessamentoPage() {
                 {canWrite && cron.enabled && !enrichPaused && (
                   <button
                     type="button"
-                    onClick={() => void runNow(cron.id)}
+                    onClick={() => askRunNow(cron)}
                     disabled={busy === `cron:${cron.id}`}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-border-color bg-bg-surface px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-bg-base disabled:opacity-50"
                   >
@@ -348,7 +376,106 @@ export default function ProcessamentoPage() {
           <p className="mt-2 text-sm text-text-muted">Sem leitura do sync.</p>
         )}
       </section>
+      {confirmCron && (
+        <MountedOverlay label={`Confirmar ${confirmCron.label}`} onDismiss={() => setConfirmCron(null)} className="max-w-md p-6">
+          {(close) => (
+            <CronRunConfirm
+              cron={confirmCron}
+              aiEnrich={data?.aiEnrich ?? null}
+              aiUsage={aiUsage}
+              busy={busy === `cron:${confirmCron.id}`}
+              onCancel={close}
+              onConfirm={() => { close(); void runNow(confirmCron.id); }}
+            />
+          )}
+        </MountedOverlay>
+      )}
     </main>
+  );
+}
+
+function CronRunConfirm({
+  cron,
+  aiEnrich,
+  aiUsage,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  cron: OpsCron;
+  aiEnrich: OpsBackground['aiEnrich'] | null;
+  aiUsage: AiUsage | null;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  if (cron.id !== 'auto-enrich' || !aiEnrich) {
+    return (
+      <div>
+        <h2 className="text-base font-semibold text-text-primary">Rodar agora: {cron.label}</h2>
+        <p className="mt-2 text-sm text-text-muted">Isso vai executar a rotina manualmente, fora do agendamento. Confirmar?</p>
+        <div className="mt-6 flex justify-end gap-2">
+          <Button onClick={onCancel}>Cancelar</Button>
+          <Button variant="primary" onClick={onConfirm} disabled={busy}>Confirmar e Disparar</Button>
+        </div>
+      </div>
+    );
+  }
+
+  const { batchSize, priceInputUsdPerMTok, priceOutputUsdPerMTok, usdBrl, dailyTokenLimit, batchApiMin } = aiEnrich;
+  const brl = (usd: number) => usd * usdBrl;
+  const fmtBrl = (v: number) => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  // Batch API cobra 50%: light ~200 in + ~250 out; heavy ~500 in + ~600 out por produto.
+  const costMinUsd = (batchSize * (200 * priceInputUsdPerMTok + 250 * priceOutputUsdPerMTok) / 1_000_000) * 0.5;
+  const costMaxUsd = (batchSize * (500 * priceInputUsdPerMTok + 600 * priceOutputUsdPerMTok) / 1_000_000) * 0.5;
+  const minutes = Math.ceil(batchSize / 5 / 60) + 3;
+  const timeLabel = minutes < 60 ? `~${minutes} min` : `~${(minutes / 60).toFixed(1)} h`;
+  const viaBatchApi = batchSize >= batchApiMin;
+  const tokensMin = batchSize * 450;
+  const pctTokens = dailyTokenLimit > 0 ? Math.round((tokensMin / dailyTokenLimit) * 100) : 0;
+  const tokensWarning = pctTokens >= 80;
+  const callsLeft = aiUsage ? Math.max(0, aiUsage.limits.calls - aiUsage.calls) : null;
+  const exceedsCalls = callsLeft !== null && batchSize > callsLeft;
+  const exceeds = exceedsCalls || (aiUsage?.capReached ?? false);
+
+  return (
+    <div>
+      <h2 className="text-base font-semibold text-text-primary">Rodar agora: {cron.label}</h2>
+      <p className="mt-2 text-sm text-text-muted">
+        Gera sugestões de NCM, descrição, SEO, nome e atributos. Nada vai ao Bling sem aprovação humana.
+      </p>
+      <dl className="mt-4 grid grid-cols-2 gap-3 text-sm">
+        <div className="rounded-lg border border-border-color/60 px-3 py-2 dark:border-white/[0.08]">
+          <dt className="text-xs text-text-muted">Lote</dt>
+          <dd className="font-semibold tabular-nums text-text-primary">até {batchSize.toLocaleString('pt-BR')} produtos</dd>
+        </div>
+        <div className="rounded-lg border border-border-color/60 px-3 py-2 dark:border-white/[0.08]">
+          <dt className="text-xs text-text-muted">Tempo estimado</dt>
+          <dd className="font-semibold text-text-primary">{timeLabel}{viaBatchApi ? ' (Batch API)' : ''}</dd>
+        </div>
+        <div className="col-span-2 rounded-lg border border-border-color/60 px-3 py-2 dark:border-white/[0.08]">
+          <dt className="text-xs text-text-muted">Custo estimado</dt>
+          <dd className="font-semibold tabular-nums text-text-primary">
+            {fmtBrl(brl(costMinUsd))} – {fmtBrl(brl(costMaxUsd))}
+          </dd>
+          <dd className="mt-0.5 text-[11px] text-text-muted">varia conforme o que falta em cada produto</dd>
+        </div>
+      </dl>
+      {tokensWarning && (
+        <p className="mt-3 rounded-lg border border-amber-600/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200" role="alert">
+          O lote vai consumir ~{pctTokens}% do limite diário de tokens.
+        </p>
+      )}
+      {exceeds && (
+        <p className="mt-3 rounded-lg border border-rose-600/40 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-800 dark:text-rose-200" role="alert">
+          O lote excede o limite diário restante — não será disparado.
+        </p>
+      )}
+      <div className="mt-6 flex justify-end gap-2">
+        <Button onClick={onCancel}>Cancelar</Button>
+        <Button variant="primary" onClick={onConfirm} disabled={busy || exceeds}>Confirmar e Disparar</Button>
+      </div>
+    </div>
   );
 }
 
