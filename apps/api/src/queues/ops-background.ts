@@ -151,7 +151,7 @@ const AI_TAB_LABELS: Record<string, string> = {
   name: 'Aprovação em massa — Nome',
   attributes: 'Aprovação em massa — Atributos',
   resend: 'Reenvio de descrição longa',
-  short: 'Reenvio de descrição curta',
+  resend_short: 'Reenvio de descrição curta',
 };
 
 function aiBatchLabel(tab: string | null, total: number): string {
