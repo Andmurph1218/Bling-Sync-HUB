@@ -46,6 +46,33 @@ const CHANNEL_NAME: Record<string, string> = {
   mercadolivre: 'Mercado Livre',
 };
 
+// Canal do blocker do CRE: prefixos ml_/score_ml_ = Mercado Livre, ns_/score_ns_ = Nuvemshop, resto = Global.
+type BlockerChannel = 'global' | 'nuvemshop' | 'mercadolivre';
+
+function blockerChannel(code: string): BlockerChannel {
+  if (code.startsWith('ml_') || code.startsWith('score_ml_')) return 'mercadolivre';
+  if (code.startsWith('ns_') || code.startsWith('score_ns_')) return 'nuvemshop';
+  return 'global';
+}
+
+const BLOCKER_CHANNEL_LABEL: Record<BlockerChannel, string> = {
+  global: 'Global',
+  nuvemshop: 'Nuvemshop',
+  mercadolivre: 'Mercado Livre',
+};
+
+const BLOCKER_CHANNEL_NEXT_STEP: Record<BlockerChannel, string> = {
+  global: 'Corrigir no ERP (Bling)',
+  nuvemshop: 'Corrigir na Nuvemshop',
+  mercadolivre: 'Corrigir no Mercado Livre',
+};
+
+const BLOCKER_CHANNEL_ORDER: Record<BlockerChannel, number> = {
+  global: 0,
+  nuvemshop: 1,
+  mercadolivre: 2,
+};
+
 function channelName(platform: string): string {
   return CHANNEL_NAME[platform] ?? platform;
 }
@@ -200,6 +227,7 @@ function FichaUnicaProdutoPage({
   const [places, setPlaces] = useState<Array<{ locationType: string; storeId: string; quantity: number; label: string; readOnly: boolean }>>([]);
   const [categories, setCategories] = useState<HubCategoryOption[]>([]);
   const [pendingAction, setPendingAction] = useState<'local' | 'erp' | null>(null);
+  const [showPausedRequirements, setShowPausedRequirements] = useState(false);
   const [cooldown, setCooldown] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -682,24 +710,55 @@ function FichaUnicaProdutoPage({
               </section>
             )}
 
-            {mainReadiness?.blockers && mainReadiness.blockers.length > 0 && (
-              <section className="rounded-2xl border border-border-color bg-bg-surface p-5">
-                <h2 className="text-sm font-bold text-text-primary">Requisitos Pendentes Explicados para o Operador</h2>
-                <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                  {mainReadiness.blockers.map((b) => {
-                    const tr = translateBlockerToPlainPortuguese(b);
-                    return (
-                      <div key={b} className="rounded-xl border border-border-color bg-bg-base/60 p-3.5 text-xs">
-                        <p className="font-semibold text-amber-700 dark:text-amber-300">{tr.title}</p>
-                        <p className="mt-1 text-text-muted">
-                          <strong>Próximo passo:</strong> {tr.nextStep}
-                        </p>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
+            {(() => {
+              const allBlockers = mainReadiness?.blockers ?? [];
+              const visibleBlockers = allBlockers
+                .filter((b) => showPausedRequirements || MERCADO_LIVRE_ACTIVE || blockerChannel(b) !== 'mercadolivre')
+                .sort((a, b) => BLOCKER_CHANNEL_ORDER[blockerChannel(a)] - BLOCKER_CHANNEL_ORDER[blockerChannel(b)]);
+              const pausedCount = allBlockers.filter((b) => !MERCADO_LIVRE_ACTIVE && blockerChannel(b) === 'mercadolivre').length;
+              if (visibleBlockers.length === 0 && pausedCount === 0) return null;
+              return (
+                <section className="rounded-2xl border border-border-color bg-bg-surface p-5">
+                  <h2 className="text-sm font-bold text-text-primary">Requisitos Pendentes Explicados para o Operador</h2>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    {visibleBlockers.map((b) => {
+                      const tr = translateBlockerToPlainPortuguese(b);
+                      const channel = blockerChannel(b);
+                      const nextStep = tr.engineCode === b ? BLOCKER_CHANNEL_NEXT_STEP[channel] : tr.nextStep;
+                      return (
+                        <div key={b} className="rounded-xl border border-border-color bg-bg-base/60 p-3.5 text-xs">
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="font-semibold text-amber-700 dark:text-amber-300">{tr.title}</p>
+                            <span className="shrink-0 rounded-md border border-border-color bg-bg-surface px-1.5 py-0.5 text-[10px] font-semibold text-text-muted">
+                              {BLOCKER_CHANNEL_LABEL[channel]}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-text-muted">
+                            <strong>Próximo passo:</strong> {nextStep}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {!MERCADO_LIVRE_ACTIVE && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] text-text-muted">
+                        Requisitos filtrados para canais ativos (Nuvemshop, Bling). Mercado Livre está pausado e não está sendo avaliado.
+                      </p>
+                      {pausedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowPausedRequirements((v) => !v)}
+                        className="rounded-lg border border-border-color px-2.5 py-1 text-[11px] font-semibold text-text-primary hover:bg-bg-base"
+                      >
+                        {showPausedRequirements ? 'Ocultar canais pausados' : `Mostrar requisitos de canais pausados (${pausedCount})`}
+                      </button>
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
 
             <section className="rounded-2xl border border-border-color bg-bg-surface p-5">
               <div className="flex items-center gap-2 text-sm font-bold text-text-primary">
@@ -737,7 +796,7 @@ function FichaUnicaProdutoPage({
                   }}
                   className="mt-1 block w-full rounded-lg border border-border-color bg-bg-base px-2.5 py-2 text-xs normal-case tracking-normal text-text-primary"
                 >
-                  <option value="">Sem categoria</option>
+                  <option value="">Sem categoria local</option>
                   {categories.map((category) => (
                     <option key={category.id} value={category.id}>{category.name}</option>
                   ))}

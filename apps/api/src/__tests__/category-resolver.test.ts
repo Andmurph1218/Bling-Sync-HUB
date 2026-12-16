@@ -11,7 +11,7 @@ import { buildPublishPreview, checklistForChannel } from '../catalog/publish-pre
 import { buildNuvemshopDraft } from '../connectors/nuvemshop/nuvemshop-draft.js';
 import { listCatalog } from '../catalog/list.js';
 import { reconcileListings } from '../services/reconciliation.service.js';
-import { calculateProductReadinessCre } from '../engines/cre.js';
+import { calculateProductReadinessCre, setCreIncludeMlForTests } from '../engines/cre.js';
 
 let pool: DbPoolLike;
 let productId: string;
@@ -19,6 +19,7 @@ const erp = { id: 'bling', fetchCategoryMappings: async () => [{ erpCategoryId: 
 
 describe('categorias soberanas do ERP', () => {
   beforeAll(async () => {
+    setCreIncludeMlForTests(true);
     const mem = newDb();
     mem.public.registerFunction({ name: 'gen_random_uuid', returns: DataType.uuid, impure: true, implementation: () => crypto.randomUUID() });
     mem.public.registerFunction({ name: 'trim', args: [DataType.text], returns: DataType.text, implementation: (v: string) => v?.trim() ?? '' });
@@ -30,7 +31,7 @@ describe('categorias soberanas do ERP', () => {
     await runAllMigrationsUp({ stripPartitionClauseForMemDb: true });
     productId = (await query<{ id: string }>(`INSERT INTO master_products (erp_id, erp_sku, erp_category_id) VALUES ('erp-category', 'SKU-CATEGORY', '901') RETURNING id`)).rows[0]!.id;
   });
-  afterAll(async () => { if (pool) await pool.end(); setPool(null); });
+  afterAll(async () => { setCreIncludeMlForTests(null); if (pool) await pool.end(); setPool(null); });
 
   it('não aceita a tabela antiga, mesmo com categoria HUB e mapa manual preenchidos', async () => {
     const category = (await query<{ id: string }>(`INSERT INTO hub_categories (name) VALUES ('Legada') RETURNING id`)).rows[0]!.id;

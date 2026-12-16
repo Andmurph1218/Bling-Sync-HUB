@@ -15,6 +15,14 @@
  */
 
 import { PoolClient } from 'pg';
+import { MERCADO_LIVRE_ACTIVE } from '../config/channels.js';
+
+/** Canal ML avaliado pelo CRE. Pausado em produção; testes religam via hook. */
+let creIncludeMl = MERCADO_LIVRE_ACTIVE;
+
+export function setCreIncludeMlForTests(value: boolean | null): void {
+  creIncludeMl = value ?? MERCADO_LIVRE_ACTIVE;
+}
 import { withTransaction } from '../db/pool.js';
 import { resolveProductCategories, resolveProductCategory } from '../services/category-resolver.service.js';
 
@@ -158,7 +166,9 @@ export async function calculateProductReadinessCre(
     );
 
     const categories = (await resolveProductCategories([masterProductId], ['mercadolivre', 'nuvemshop'], client)).get(masterProductId);
-    const mlCategoryVerified = await verifiedMlCategory(masterProductId, categories?.get('mercadolivre'), client);
+    const mlCategoryVerified = creIncludeMl
+      ? await verifiedMlCategory(masterProductId, categories?.get('mercadolivre'), client)
+      : false;
 
     const overridesRes = await client.query<{
       variant_id: string;
@@ -289,9 +299,15 @@ export async function calculateProductReadinessCre(
         blingFiscal + blingOperational + blingIdentification
       );
 
+      const nsCategoryMapped = Boolean(categories?.get('nuvemshop'));
+      if (!nsCategoryMapped) blockers.push('ns_category_not_mapped');
+
       // =======================================================================
       // 2. SCORE MERCADO LIVRE (Título 25 + Conteúdo 20 + Imagens 20 + Atributos 20 + Logística 15 = 100)
+      // Com o canal pausado, nem score nem blockers/melhorias do ML são gerados.
       // =======================================================================
+      let scoreMl = 0;
+      if (creIncludeMl) {
       const mlTitleOverride =
         overridesRes.rows.find(
           (o) =>
@@ -350,8 +366,6 @@ export async function calculateProductReadinessCre(
       }
 
       let mlAttrPts = 0;
-      const nsCategoryMapped = Boolean(categories?.get('nuvemshop'));
-      if (!nsCategoryMapped) blockers.push('ns_category_not_mapped');
       if (mlCategoryVerified) {
         mlAttrPts = 20;
       } else {
@@ -375,10 +389,11 @@ export async function calculateProductReadinessCre(
         });
       }
 
-      const scoreMl = Math.min(
+      scoreMl = Math.min(
         100,
         mlTitlePts + mlContentPts + mlImagePts + mlAttrPts + mlLogisticsPts
       );
+      }
 
       // =======================================================================
       // 3. SCORE NUVEMSHOP (Conteúdo 35 + SEO 25 + Imagens 20 + Conversão 20 = 100)
@@ -468,11 +483,23 @@ export async function calculateProductReadinessCre(
       const publishableNs =
         noFiscalOrPriceBlock && scoreNs >= CRE_THRESHOLDS.nuvemshop.publishContent;
 
-      if (scoreMl < CRE_THRESHOLDS.mercadolivre.publishContent) {
+      if (creIncludeMl && scoreMl < CRE_THRESHOLDS.mercadolivre.publishContent) {
         blockers.push('score_ml_below_50');
       }
       if (scoreNs < CRE_THRESHOLDS.nuvemshop.publishContent) {
         blockers.push('score_ns_below_45');
+      }
+
+      // Com o ML pausado, preserva o último score ML gravado em vez de zerar.
+      let effectiveScoreMl = scoreMl;
+      let effectivePublishableMl = publishableMl;
+      if (!creIncludeMl) {
+        const priorMl = await client.query(
+          `SELECT score_ml, publishable_ml FROM channel_readiness_scores WHERE variant_id = $1`,
+          [v.id]
+        );
+        effectiveScoreMl = priorMl.rows[0]?.score_ml ?? 0;
+        effectivePublishableMl = priorMl.rows[0]?.publishable_ml ?? false;
       }
 
       await client.query(
@@ -495,10 +522,10 @@ export async function calculateProductReadinessCre(
           masterProductId,
           v.id,
           scoreBling,
-          scoreMl,
+          effectiveScoreMl,
           scoreNs,
           publishableBling,
-          publishableMl,
+          effectivePublishableMl,
           publishableNs,
           JSON.stringify(blockers),
           JSON.stringify(top3Improvements),
@@ -514,7 +541,7 @@ export async function calculateProductReadinessCre(
           masterProductId,
           v.id,
           scoreBling,
-          scoreMl,
+          effectiveScoreMl,
           scoreNs,
           JSON.stringify(blockers),
           JSON.stringify(top3Improvements),
@@ -525,15 +552,15 @@ export async function calculateProductReadinessCre(
         variant_id: v.id,
         master_product_id: masterProductId,
         score_bling: scoreBling,
-        score_ml: scoreMl,
+        score_ml: effectiveScoreMl,
         score_ns: scoreNs,
         publishable_bling: publishableBling,
-        publishable_ml: publishableMl,
+        publishable_ml: effectivePublishableMl,
         publishable_ns: publishableNs,
         premium_bling: scoreBling >= CRE_THRESHOLDS.bling.premium,
-        premium_ml: scoreMl >= CRE_THRESHOLDS.mercadolivre.premium,
+        premium_ml: effectiveScoreMl >= CRE_THRESHOLDS.mercadolivre.premium,
         premium_ns: scoreNs >= CRE_THRESHOLDS.nuvemshop.premium,
-        can_create_ml: publishableMl && mlCategoryVerified,
+        can_create_ml: creIncludeMl && publishableMl && mlCategoryVerified,
         can_create_ns: publishableNs && nsCategoryMapped,
         blockers,
         top_improvements: top3Improvements,
@@ -545,7 +572,9 @@ export async function calculateProductReadinessCre(
       variantResults.length > 0
         ? Math.min(
             ...variantResults.map((vr) =>
-              Math.min(vr.score_bling, vr.score_ml, vr.score_ns)
+              creIncludeMl
+                ? Math.min(vr.score_bling, vr.score_ml, vr.score_ns)
+                : Math.min(vr.score_bling, vr.score_ns)
             )
           )
         : 0;

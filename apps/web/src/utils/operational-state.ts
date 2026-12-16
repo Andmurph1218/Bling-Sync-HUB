@@ -114,6 +114,18 @@ export function translateBlockerToPlainPortuguese(code: string): {
         nextStep: 'Expandir descrição técnica (>= 180 caracteres) e adicionar fotos >= 500x500',
         engineCode: 'CRE · score_ml_below_50',
       };
+    case 'ns_category_not_mapped':
+      return {
+        title: 'Categoria da Nuvemshop ainda não mapeada para este produto',
+        nextStep: 'Mapear a categoria do ERP para a Nuvemshop em Canais → Categorias',
+        engineCode: 'CRE · ns_category_not_mapped',
+      };
+    case 'price_zero_or_negative':
+      return {
+        title: 'Preço zerado ou negativo no cadastro do Bling',
+        nextStep: 'Corrigir o preço no ERP (Bling)',
+        engineCode: 'CRE · price_zero_or_negative',
+      };
     case 'score_ns_below_45':
       return {
         title: 'Conteúdo e SEO abaixo do mínimo para publicar na Nuvemshop (< 45 pts)',

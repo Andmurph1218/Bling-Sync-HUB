@@ -6,12 +6,14 @@ import { runAllMigrationsUp } from '../db/migrator.js';
 import {
   calculateProductReadinessCre,
   checkStepReadinessGate,
+  setCreIncludeMlForTests,
 } from '../engines/cre.js';
 
 describe('Fase 7 — Motor de Prontidão CRE (Três Scores por Variante, KPI da Pior Variante, Top 3 Melhorias e Estoque Não Lê o Score)', () => {
   let poolInstance: DbPoolLike;
 
   beforeAll(async () => {
+    setCreIncludeMlForTests(true);
     const mem = newDb();
 
     mem.public.registerFunction({
@@ -43,6 +45,7 @@ describe('Fase 7 — Motor de Prontidão CRE (Três Scores por Variante, KPI da 
   });
 
   afterAll(async () => {
+    setCreIncludeMlForTests(null);
     if (poolInstance) {
       await poolInstance.end();
     }
