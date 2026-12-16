@@ -27,7 +27,7 @@ describe('ops background: filas + batches + crons + sync', () => {
   it('consolida filas com contagens completas, batches, crons e sync', async () => {
     await query(
       `INSERT INTO ai_approval_batches (tab, status, total, processed, succeeded, failed)
-       VALUES ('short', 'running', 100, 40, 38, 2),
+       VALUES ('resend_short', 'running', 100, 40, 38, 2),
               ('fiscal', 'done', 10, 10, 10, 0)`,
       []
     );
