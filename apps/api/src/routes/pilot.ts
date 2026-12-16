@@ -38,9 +38,10 @@ pilotRouter.post('/api/admin/pilot/start', admin, async (req: Request, res: Resp
 /** POST /api/admin/pilot/expand — adiciona SKUs elegíveis à allowlist do piloto ativo. */
 pilotRouter.post('/api/admin/pilot/expand', admin, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const body = (req.body ?? {}) as { limit?: unknown };
+    const body = (req.body ?? {}) as { limit?: unknown; minCre?: unknown };
     const limit = typeof body.limit === 'number' && Number.isFinite(body.limit) ? body.limit : undefined;
-    res.status(200).json(await expandPilot(limit));
+    const minCre = typeof body.minCre === 'number' && Number.isFinite(body.minCre) ? body.minCre : undefined;
+    res.status(200).json(await expandPilot(limit, minCre));
   } catch (error) {
     if (error instanceof PilotError) {
       res.status(error.code === 'not_running' ? 409 : 422).json({ error: error.code, message: error.message });

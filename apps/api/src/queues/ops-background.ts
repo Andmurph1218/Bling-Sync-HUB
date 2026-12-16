@@ -61,6 +61,8 @@ export interface OpsCron {
   schedule: string;
   nextRunAt: string | null;
   disabledReason: string | null;
+  /** Itens elegíveis para o disparo manual (ex.: frágeis úteis pendentes). */
+  candidates?: number;
 }
 
 export interface OpsSync {
@@ -272,6 +274,28 @@ async function collectCrons(probe?: QueueProbe): Promise<OpsCron[]> {
     schedule: env.AUTO_ENRICH_CRON || '0 3,12 * * *',
     nextRunAt: autoEnrichNext,
     disabledReason: env.AUTO_ENRICH_DAILY ? null : 'Desligado (config: AUTO_ENRICH_DAILY=false)',
+  });
+  let usefulCount = 0;
+  try {
+    const useful = await query<{ n: string }>(
+      `SELECT count(*) AS n
+       FROM catalog_fragile_candidates c
+       JOIN master_products mp ON mp.id = c.product_id
+       WHERE c.ai_verdict = 'useful' AND c.status = 'pending'
+         AND mp.archived_at IS NULL AND mp.catalog_status = 'active'`
+    );
+    usefulCount = Number(useful.rows[0]?.n ?? 0);
+  } catch {
+    usefulCount = 0;
+  }
+  crons.push({
+    id: 'enrich-useful',
+    label: 'Enriquecimento de frágeis úteis',
+    enabled: usefulCount > 0,
+    schedule: 'disparo manual (sob demanda)',
+    nextRunAt: null,
+    disabledReason: usefulCount === 0 ? 'Nenhum produto útil pendente' : null,
+    candidates: usefulCount,
   });
   crons.push({
     id: 'dedup',

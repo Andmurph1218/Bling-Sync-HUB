@@ -176,7 +176,7 @@ export interface PilotSku {
 }
 
 /** Top SKUs para o piloto: checklist HUB 100% e melhor CRE de canal > 70. */
-export async function selectPilotSkus(limit = 10): Promise<PilotSku[]> {
+export async function selectPilotSkus(limit = 10, minCre = 70): Promise<PilotSku[]> {
   const rows = await query<{ id: string; erp_sku: string; name: string | null; cre: number }>(
     `${DISPLAY_VARIANT_CTE}
      SELECT mp.id::text AS id, mp.erp_sku, mp.name, sc.cre::int AS cre
@@ -192,10 +192,10 @@ export async function selectPilotSkus(limit = 10): Promise<PilotSku[]> {
      WHERE mp.catalog_status = 'active' AND mp.archived_at IS NULL
        AND (${CHECKLIST_OK}) = 9
        AND trim(coalesce(mp.erp_sku, '')) <> ''
-       AND sc.cre > 70
+       AND sc.cre > $2
      ORDER BY sc.cre DESC, mp.erp_sku
      LIMIT $1`,
-    [Math.max(1, Math.floor(limit))]
+    [Math.max(1, Math.floor(limit)), Math.max(0, Math.floor(minCre))]
   );
   return rows.rows;
 }
@@ -280,20 +280,21 @@ async function enqueuePilotSkus(items: Array<{ id: string; sku: string }>): Prom
 
 /**
  * Expande a allowlist do piloto em andamento: une os SKUs atuais aos top-10
- * elegíveis (checklist 100% + CRE > 70). Não desliga nada — só amplia.
+ * elegíveis (checklist 100% + CRE > minCre, default 70). Não desliga nada — só amplia.
  */
 export async function expandPilot(
-  limit = 10
+  limit = 10,
+  minCre = 70
 ): Promise<{ skus: string[]; added: string[]; publish: PilotEnqueueResult }> {
   const status = await getGoLiveStatus();
   if (!status.pilot.active) {
     throw new PilotError('Nenhum piloto em andamento para expandir.', 'not_running');
   }
   const current = new Set(status.pilot.skus);
-  const candidates = await selectPilotSkus(Math.max(1, Math.min(50, Math.floor(limit))));
+  const candidates = await selectPilotSkus(Math.max(1, Math.min(50, Math.floor(limit))), minCre);
   const added = candidates.filter((row) => !current.has(row.erp_sku));
   if (added.length === 0) {
-    throw new PilotError('Nenhum SKU novo elegível (checklist 100% + CRE > 70) para expandir.', 'no_skus');
+    throw new PilotError(`Nenhum SKU novo elegível (checklist 100% + CRE > ${minCre}) para expandir.`, 'no_skus');
   }
   const merged = [...current, ...added.map((row) => row.erp_sku)];
   persistEnvVar('LIVE_PUBLISH_ALLOWLIST', merged.join(','));

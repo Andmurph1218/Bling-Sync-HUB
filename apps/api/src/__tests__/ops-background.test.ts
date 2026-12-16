@@ -67,7 +67,10 @@ describe('ops background: filas + batches + crons + sync', () => {
 
     const autoEnrich = snapshot.crons.find((c) => c.id === 'auto-enrich');
     expect(autoEnrich).toBeDefined();
-    expect(snapshot.crons.map((c) => c.id).sort()).toEqual(['auto-enrich', 'dedup', 'reconcile']);
+    expect(snapshot.crons.map((c) => c.id).sort()).toEqual(['auto-enrich', 'dedup', 'enrich-useful', 'reconcile']);
+    const enrichUseful = snapshot.crons.find((c) => c.id === 'enrich-useful');
+    expect(enrichUseful?.enabled).toBe(false);
+    expect(enrichUseful?.disabledReason).toBe('Nenhum produto útil pendente');
 
     expect(snapshot.sync?.status).toBe('processing');
     expect(snapshot.sync?.lastCompletedPage).toBe(4);

@@ -295,22 +295,6 @@ export function SaneamentoPanel({
     }
   };
 
-  /** Botão de topo: enfileira os 'useful' para enriquecimento (só sugestões, nada vai ao Bling). */
-  const enrichUseful = async () => {
-    const count = data.fragile.filter((item) => item.ai_verdict === 'useful').length;
-    if (count === 0) return;
-    if (!window.confirm(`Enviar os ${count} cadastro(s) que a IA marcou como úteis para o enriquecimento?`)) return;
-    setBulkBusy('useful');
-    try {
-      const result = await apiFetch<{ queued: number }>('/api/admin/ai/enrich-useful-batch', { method: 'POST' });
-      onNotice(`${result.queued.toLocaleString('pt-BR')} produto(s) úteis enfileirados para enriquecimento. Acompanhe em Aprovação IA.`);
-    } catch {
-      onNotice('Não foi possível enfileirar os produtos úteis.');
-    } finally {
-      setBulkBusy(null);
-    }
-  };
-
   /** Limpeza de kits: dry-run só lista; a execução deleta ou inativa no Bling. */
   const runKitCleanup = async (dryRun: boolean) => {
     setKitBusy(dryRun ? 'dry' : 'run');
@@ -518,15 +502,13 @@ export function SaneamentoPanel({
           </div>
           <div className="flex items-center gap-2">
             {data.fragile.some((item) => item.ai_verdict === 'useful') && (
-              <button
-                type="button"
-                onClick={() => void enrichUseful()}
-                disabled={bulkBusy !== null}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700/50 bg-bg-surface px-3 py-1.5 text-xs font-semibold text-emerald-700 disabled:opacity-50 dark:text-emerald-300"
+              <a
+                href="/processamento"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700/50 bg-bg-surface px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-bg-base dark:text-emerald-300"
               >
-                {bulkBusy === 'useful' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                Enriquecer Úteis ({data.fragile.filter((item) => item.ai_verdict === 'useful').length})
-              </button>
+                <Sparkles className="h-3.5 w-3.5" />
+                {data.fragile.filter((item) => item.ai_verdict === 'useful').length} úteis — enriquecer em Processamento
+              </a>
             )}
             {data.fragile.some((item) => item.ai_verdict === 'disposable') && (
               <button

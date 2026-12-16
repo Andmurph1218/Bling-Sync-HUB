@@ -49,6 +49,7 @@ interface OpsCron {
   schedule: string;
   nextRunAt: string | null;
   disabledReason: string | null;
+  candidates?: number;
 }
 
 interface OpsBackground {
@@ -171,7 +172,7 @@ export default function ProcessamentoPage() {
   function askRunNow(cron: OpsCron) {
     setAiUsage(null);
     setConfirmCron(cron);
-    if (cron.id === 'auto-enrich') {
+    if (cron.id === 'auto-enrich' || cron.id === 'enrich-useful') {
       apiFetch<AiUsage>('/api/admin/ai/usage').then(setAiUsage).catch(() => setAiUsage(null));
     }
   }
@@ -180,9 +181,11 @@ export default function ProcessamentoPage() {
     const endpoint =
       cronId === 'auto-enrich'
         ? '/api/admin/ai/enrich-batch-catalog'
-        : cronId === 'dedup'
-          ? '/api/admin/duplicates/scan'
-          : '/api/admin/reconcile-now';
+        : cronId === 'enrich-useful'
+          ? '/api/admin/ai/enrich-useful-batch'
+          : cronId === 'dedup'
+            ? '/api/admin/duplicates/scan'
+            : '/api/admin/reconcile-now';
     setBusy(`cron:${cronId}`);
     try {
       await apiFetch(endpoint, { method: 'POST' });
@@ -306,13 +309,18 @@ export default function ProcessamentoPage() {
         <h2 className="text-xs font-semibold uppercase tracking-wide text-text-muted">Rotinas agendadas</h2>
         <ul className="mt-3 space-y-2">
           {data?.crons.map((cron) => {
-            const enrichPaused = cron.id === 'auto-enrich' && data.aiBatchSize === 0;
+            const enrichPaused = (cron.id === 'auto-enrich' || cron.id === 'enrich-useful') && data.aiBatchSize === 0;
             return (
               <li key={cron.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-color bg-bg-base/60 px-3 py-2">
                 <div>
                   <p className="text-sm font-medium text-text-primary">{cron.label}</p>
                   <p className="text-[11px] text-text-muted">
-                    {cron.enabled && !enrichPaused ? `Agendado: ${cron.schedule}${cron.nextRunAt ? ` · próximo: ${when(cron.nextRunAt)}` : ''}` : (cron.disabledReason ?? 'Desligado (config)')}
+                    {cron.id === 'enrich-useful'
+                      ? `Enriquece produtos classificados como frágeis úteis (sem NCM, descrição, SEO ou nome padronizado)${cron.candidates ? '' : ' — Nenhum produto útil pendente'}`
+                      : cron.enabled && !enrichPaused
+                        ? `Agendado: ${cron.schedule}${cron.nextRunAt ? ` · próximo: ${when(cron.nextRunAt)}` : ''}`
+                        : (cron.disabledReason ?? 'Desligado (config)')}
+                    {cron.candidates != null && cron.candidates > 0 && ` · ${cron.candidates.toLocaleString('pt-BR')} produtos úteis elegíveis`}
                     {enrichPaused && ' · Enriquecimento pausado (AI_BATCH_SIZE=0)'}
                   </p>
                 </div>
@@ -409,7 +417,8 @@ function CronRunConfirm({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
-  if (cron.id !== 'auto-enrich' || !aiEnrich) {
+  const isEnrich = cron.id === 'auto-enrich' || cron.id === 'enrich-useful';
+  if (!isEnrich || !aiEnrich) {
     return (
       <div>
         <h2 className="text-base font-semibold text-text-primary">Rodar agora: {cron.label}</h2>
@@ -422,7 +431,10 @@ function CronRunConfirm({
     );
   }
 
-  const { batchSize, priceInputUsdPerMTok, priceOutputUsdPerMTok, usdBrl, dailyTokenLimit, batchApiMin } = aiEnrich;
+  const { priceInputUsdPerMTok, priceOutputUsdPerMTok, usdBrl, dailyTokenLimit, batchApiMin } = aiEnrich;
+  const batchSize = cron.id === 'enrich-useful'
+    ? Math.min(cron.candidates ?? 0, aiEnrich.batchSize)
+    : aiEnrich.batchSize;
   const brl = (usd: number) => usd * usdBrl;
   const fmtBrl = (v: number) => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
   // Batch API cobra 50%: light ~200 in + ~250 out; heavy ~500 in + ~600 out por produto.
@@ -442,7 +454,9 @@ function CronRunConfirm({
     <div>
       <h2 className="text-base font-semibold text-text-primary">Rodar agora: {cron.label}</h2>
       <p className="mt-2 text-sm text-text-muted">
-        Gera sugestões de NCM, descrição, SEO, nome e atributos. Nada vai ao Bling sem aprovação humana.
+        {cron.id === 'enrich-useful'
+          ? 'Enriquece produtos classificados como frágeis úteis (sem NCM, descrição, SEO ou nome padronizado). Nada vai ao Bling sem aprovação humana.'
+          : 'Gera sugestões de NCM, descrição, SEO, nome e atributos. Nada vai ao Bling sem aprovação humana.'}
       </p>
       <dl className="mt-4 grid grid-cols-2 gap-3 text-sm">
         <div className="rounded-lg border border-border-color/60 px-3 py-2 dark:border-white/[0.08]">
