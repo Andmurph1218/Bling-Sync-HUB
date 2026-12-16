@@ -105,11 +105,6 @@ interface CatalogSheet {
   category: { id: string; name: string } | null;
 }
 
-interface HubCategoryOption {
-  id: string;
-  name: string;
-}
-
 interface ProductDetailPayload {
   product: {
     id: string;
@@ -225,7 +220,6 @@ function FichaUnicaProdutoPage({
   }>>([]);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [places, setPlaces] = useState<Array<{ locationType: string; storeId: string; quantity: number; label: string; readOnly: boolean }>>([]);
-  const [categories, setCategories] = useState<HubCategoryOption[]>([]);
   const [pendingAction, setPendingAction] = useState<'local' | 'erp' | null>(null);
   const [showPausedRequirements, setShowPausedRequirements] = useState(false);
   const [cooldown, setCooldown] = useState(0);
@@ -269,15 +263,13 @@ function FichaUnicaProdutoPage({
     void (async () => {
       setLoadState('loading');
       try {
-        const [json, push, sheetPayload, categoryPayload] = await Promise.all([
+        const [json, push, sheetPayload] = await Promise.all([
           apiFetch<ProductDetailPayload>(`/api/dashboard/products/${encodeURIComponent(erpId)}`),
           apiFetch<{ attempts: PushAttemptRow[] }>('/api/dashboard/push-attempts').catch(() => ({ attempts: [] })),
           apiFetch<CatalogSheet>(`/api/catalog/products/${encodeURIComponent(erpId)}/sheet`).catch(() => null),
-          apiFetch<{ categories: HubCategoryOption[] }>('/api/catalog/categories').catch(() => ({ categories: [] })),
         ]);
         setDetail(json);
         setSheet(sheetPayload);
-        setCategories(categoryPayload.categories);
         setPushAttempts(push.attempts.filter((a) => a.productName === json.product.name));
         setLiveFromDb(true);
         setLoadState('ok');
@@ -780,28 +772,35 @@ function FichaUnicaProdutoPage({
                 </div>
               </div>
 
-              <label className="mt-4 block max-w-sm text-[11px] uppercase tracking-wider text-text-muted">
-                Categoria do catálogo
-                <select
-                  value={sheet?.category?.id ?? ''}
-                  onChange={(event) => {
-                    const hubCategoryId = event.target.value || null;
-                    void apiFetch(`/api/catalog/products/${prod.id}/category`, {
-                      method: 'PUT',
-                      json: { hubCategoryId },
-                    }).then(() => {
-                      const selected = categories.find((category) => category.id === hubCategoryId) ?? null;
-                      setSheet((current) => current ? { ...current, category: selected } : current);
-                    });
-                  }}
-                  className="mt-1 block w-full rounded-lg border border-border-color bg-bg-base px-2.5 py-2 text-xs normal-case tracking-normal text-text-primary"
-                >
-                  <option value="">Sem categoria local</option>
-                  {categories.map((category) => (
-                    <option key={category.id} value={category.id}>{category.name}</option>
-                  ))}
-                </select>
-              </label>
+              <div className="mt-4 max-w-sm rounded-xl border border-border-color bg-bg-base/60 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] uppercase tracking-wider text-text-muted">Categoria no Bling (ERP)</span>
+                  <a
+                    href={buildBlingProductUrl(prod?.erp_id ?? erpId)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-text-muted hover:text-text-primary"
+                  >
+                    Abrir no Bling
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+                {prod.category ? (
+                  <p className="mt-1 text-sm font-semibold text-text-primary">
+                    {prod.category}
+                  </p>
+                ) : (
+                  <p className="mt-1 text-sm font-semibold text-amber-700 dark:text-amber-300">
+                    Sem categoria no Bling
+                    <span className="mt-0.5 block text-[11px] font-normal">
+                      Corrija o cadastro no Bling e aguarde o sync.
+                    </span>
+                  </p>
+                )}
+                <p className="mt-1.5 text-[11px] text-text-muted">
+                  A categoria no Bling é usada para o resolver de canais (Nuvemshop, ML). Para alterar, edite o cadastro no Bling.
+                </p>
+              </div>
 
               {sheet && (
                 <div className="mt-5">
@@ -826,7 +825,7 @@ function FichaUnicaProdutoPage({
                   <p className="mt-1 font-mono text-base font-bold tabular-nums text-text-primary">
                     {mainVar?.price ? `R$ ${mainVar.price}` : 'Sem preço'}
                   </p>
-                  <span className="mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">Origem: Bling v3</span>
+                  <span className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-400">Origem: Bling v3</span>
                 </div>
                 <div className="flex h-full flex-col justify-between rounded-xl border border-border-color bg-bg-base/60 p-4">
                   <span className="text-[11px] uppercase tracking-wider text-text-muted">Preço de Custo</span>

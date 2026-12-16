@@ -794,3 +794,82 @@ test('menu lateral agrupa Análise de Problemas e Ferramentas IA com links por f
   await nav.getByRole('link', { name: 'Saneamento do Catálogo' }).click();
   await expect(page.getByRole('heading', { name: /Cadastros frágeis/ })).toBeVisible();
 });
+
+test('ficha: categoria do Bling read-only e requisitos filtrados por canal ativo', async ({ page }) => {
+  await fixtures(page, 'light');
+  const detail = {
+    product: {
+      id: 'p-727', erp_id: '148529', erp_sku: '727-133',
+      ncm: null, cest: null, tax_origin: null, unit: null, requires_cest: false,
+      ncm_status: 'missing', ncm_fiscal_risk: false, bling_tipo: 'P', product_format: 'S',
+      name: 'Blocos de derivação de 8 níveis 727-133 Wago', description: null,
+      short_description: null, brand: 'Wago', category: 'Bornes montados em trilho',
+      catalog_status: 'active', last_bling_sync: '2026-12-16T00:00:00Z',
+    },
+    variants: [], stockBalances: [], platformLinks: [],
+    readiness: [{
+      variant_id: 'v1', score_bling: 40, score_ml: 30, score_ns: 35,
+      publishable_bling: false, publishable_ml: false, publishable_ns: false,
+      blockers: ['ncm_invalid_or_conflict', 'ns_category_not_mapped', 'ml_category_not_verified', 'score_ml_below_50'],
+      top_improvements: [],
+    }],
+    channelOverrides: [], qualityHistory: [],
+  };
+  const sheet = {
+    item: {
+      id: 'p-727', name: detail.product.name, brand: 'Wago',
+      checklist: { percent: 50, items: [] },
+      integrations: [{ platform: 'nuvemshop', label: 'Nuvemshop', percent: 50, ready: false, blockers: [] }],
+    },
+    images: [], storePrices: [], category: null,
+  };
+  await page.route('**/api/dashboard/products/727-133', (route) => route.fulfill({ json: detail }));
+  await page.route('**/api/catalog/products/727-133/sheet', (route) => route.fulfill({ json: sheet }));
+  await page.route('**/api/dashboard/push-attempts', (route) => route.fulfill({ json: { attempts: [] } }));
+  await page.goto(`${base}/catalogo/727-133`);
+
+  // Categoria do Bling read-only; nada de dropdown de categoria local.
+  await expect(page.getByText('Categoria no Bling (ERP)', { exact: true })).toBeVisible();
+  await expect(page.getByText('Bornes montados em trilho', { exact: true })).toBeVisible();
+  await expect(page.getByRole('combobox')).toHaveCount(0);
+  await expect(page.getByText('Sem categoria local')).toHaveCount(0);
+
+  // Requisitos: ML pausado esconde os dois blockers do ML; badges de canal presentes.
+  await expect(page.getByText('Categoria do Mercado Livre ainda não mapeada para este produto')).toHaveCount(0);
+  await expect(page.getByText(/Conteúdo abaixo do mínimo para publicar no Mercado Livre/)).toHaveCount(0);
+  await expect(page.getByText('NCM ausente, inválido ou divergente entre variações')).toBeVisible();
+  await expect(page.getByText('Global', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('Nuvemshop', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/Requisitos filtrados para canais ativos/)).toBeVisible();
+
+  // Toggle revela os requisitos pausados.
+  await page.getByRole('button', { name: /Mostrar requisitos de canais pausados \(2\)/ }).click();
+  await expect(page.getByText('Categoria do Mercado Livre ainda não mapeada para este produto')).toBeVisible();
+
+  const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(axe.violations.map(issue => ({ id: issue.id, targets: issue.nodes.map(node => node.target) }))).toEqual([]);
+});
+
+test('ficha: produto sem categoria no Bling mostra aviso', async ({ page }) => {
+  await fixtures(page, 'light');
+  const detail = {
+    product: {
+      id: 'p-nc', erp_id: '999', erp_sku: 'NC-1',
+      ncm: null, cest: null, tax_origin: null, unit: null, requires_cest: false,
+      ncm_status: 'ok', ncm_fiscal_risk: false, bling_tipo: 'P', product_format: 'S',
+      name: 'Produto sem categoria', description: null,
+      short_description: null, brand: null, category: null,
+      catalog_status: 'active', last_bling_sync: '2026-12-16T00:00:00Z',
+    },
+    variants: [], stockBalances: [], platformLinks: [],
+    readiness: [], channelOverrides: [], qualityHistory: [],
+  };
+  const sheet = { item: { id: 'p-nc', name: 'Produto sem categoria', brand: null, checklist: { percent: 50, items: [] }, integrations: [] }, images: [], storePrices: [], category: null };
+  await page.route('**/api/dashboard/products/999', (route) => route.fulfill({ json: detail }));
+  await page.route('**/api/catalog/products/999/sheet', (route) => route.fulfill({ json: sheet }));
+  await page.route('**/api/dashboard/push-attempts', (route) => route.fulfill({ json: { attempts: [] } }));
+  await page.goto(`${base}/catalogo/999`);
+
+  await expect(page.getByText('Sem categoria no Bling')).toBeVisible();
+  await expect(page.getByText('Corrija o cadastro no Bling e aguarde o sync.')).toBeVisible();
+});
