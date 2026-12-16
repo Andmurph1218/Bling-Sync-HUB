@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+echo "update-hub.sh — preserva .env. NÃO use remote-deploy.sh (reescreve .env)."
 APP=/opt/bling-sync-hub
 rm -rf /tmp/bling-new
 mkdir -p /tmp/bling-new
