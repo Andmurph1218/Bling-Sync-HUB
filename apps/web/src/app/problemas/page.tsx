@@ -106,12 +106,6 @@ function stuckPublishMessage(count: number): string {
   return `${count.toLocaleString('pt-BR')} envios estavam travados em processamento por mais de 15 minutos e foram marcados como falha para reprocessar.`;
 }
 
-function latencyLabel(ms: number | null): string {
-  if (ms === null) return '—';
-  if (ms < 1000) return `${ms.toLocaleString('pt-BR')} ms`;
-  return `${(ms / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} s`;
-}
-
 const FILTERS: Array<{ type: Filter; label: string }> = [
   { type: 'todos', label: 'Todos' },
   { type: 'estoque', label: 'Problemas de Estoque' },
@@ -170,6 +164,7 @@ export default function ProblemasPage() {
   const [aiBusy, setAiBusy] = useState(false);
   const [aiConfirmOpen, setAiConfirmOpen] = useState(false);
   const [aiQueue, setAiQueue] = useState<{ waiting: number; active: number; failed: number } | null>(null);
+  const [failedJobs, setFailedJobs] = useState<{ count: number; queues: number }>({ count: 0, queues: 0 });
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -200,6 +195,11 @@ export default function ProblemasPage() {
       setQueues(await apiFetch<QueueObservability>('/api/ops/queues'));
     } catch {
       setQueues(null);
+    }
+    try {
+      setFailedJobs(await apiFetch<{ count: number; queues: number }>('/api/ops/failures/count'));
+    } catch {
+      setFailedJobs({ count: 0, queues: 0 });
     }
     try {
       const ai = await apiFetch<{ counts: Record<string, number> | null }>(
@@ -508,32 +508,14 @@ export default function ProblemasPage() {
           {queues.syncAlert.error ? <span className="mt-1 block text-text-muted">{queues.syncAlert.error}</span> : null}
         </p>
       )}
-      {queues && queues.queues.length > 0 && (
-        <section className="mt-4 overflow-hidden rounded-xl border border-border-color bg-bg-surface" aria-label="Filas">
-          <table className="w-full text-left text-sm">
-            <caption className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-text-muted">Filas</caption>
-            <thead>
-              <tr className="border-t border-border-color text-[11px] uppercase tracking-wide text-text-muted">
-                <th className="px-4 py-2 font-semibold">Fila</th>
-                <th className="px-4 py-2 font-semibold">Aguardando</th>
-                <th className="px-4 py-2 font-semibold">Ativos</th>
-                <th className="px-4 py-2 font-semibold">Falhos</th>
-                <th className="px-4 py-2 font-semibold">Latência</th>
-              </tr>
-            </thead>
-            <tbody>
-              {queues.queues.map((item) => (
-                <tr key={item.queue} className="border-t border-border-color text-text-primary">
-                  <th className="px-4 py-2 text-left text-sm font-medium">{item.label}</th>
-                  <td className="px-4 py-2">{item.available ? item.waiting.toLocaleString('pt-BR') : '—'}</td>
-                  <td className="px-4 py-2">{item.available ? item.active.toLocaleString('pt-BR') : '—'}</td>
-                  <td className="px-4 py-2">{item.available ? item.failed.toLocaleString('pt-BR') : '—'}</td>
-                  <td className="px-4 py-2">{item.available ? latencyLabel(item.latencyMs) : 'sem leitura'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
+      {failedJobs.count > 0 && (
+        <p className="mt-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-text-primary" role="alert">
+          <span className="font-semibold">
+            {failedJobs.count.toLocaleString('pt-BR')} jobs falharam em {failedJobs.queues || 1} {failedJobs.queues === 1 ? 'fila' : 'filas'}
+          </span>
+          {' — '}
+          <Link href="/processamento" className="font-semibold underline underline-offset-2">ver em Processamento em Background</Link>
+        </p>
       )}
       {deadLetterGroups.length > 0 && (
         <section className="mt-4 space-y-2" aria-label="Fila morta">
@@ -670,7 +652,12 @@ export default function ProblemasPage() {
             <BrokenFormatPanel isAdmin={canSyncErp} onNotice={setNotice} />
           )}
 
-          {filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && filter !== 'saneamento' && filter !== 'quebrados' && !loading && visible.length === 0 && !error && (
+          {filter === 'todos' && !loading && visible.length === 0 && deadLetterGroups.length === 0 && failedJobs.count === 0 && !error && (
+            <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
+              Nenhum problema aberto. Canais saudáveis.
+            </p>
+          )}
+          {filter !== 'todos' && filter !== 'duplicidades' && filter !== 'divergencias' && filter !== 'aprovacao-ia' && filter !== 'saneamento' && filter !== 'quebrados' && !loading && visible.length === 0 && !error && (
             <p className="rounded-xl border border-border-color bg-bg-surface px-4 py-8 text-center text-sm text-text-muted">
               Nenhuma exceção neste filtro.
             </p>

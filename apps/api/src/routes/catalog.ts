@@ -771,6 +771,53 @@ catalogRouter.get('/api/ops/queues', requireRole('operator', 'admin'), async (_r
   }
 });
 
+catalogRouter.get('/api/ops/background', requireRole('operator', 'admin'), async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { collectOpsBackground } = await import('../queues/ops-background.js');
+    res.status(200).json(await collectOpsBackground());
+  } catch (error) {
+    next(error);
+  }
+});
+
+/** Badge do menu: total de jobs falhos nas filas + itens falhos em lotes ativos. */
+catalogRouter.get('/api/ops/failures/count', requireRole('operator', 'admin'), async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { collectOpsBackground } = await import('../queues/ops-background.js');
+    const snapshot = await collectOpsBackground();
+    const queuesWithFailures = snapshot.queues.filter((queue) => queue.failed > 0).length;
+    res.status(200).json({ count: snapshot.failedTotal, queues: queuesWithFailures });
+  } catch (error) {
+    next(error);
+  }
+});
+
+catalogRouter.post('/api/ops/queues/:name/retry-failed', requireRole('operator', 'admin'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { retryFailedJobs } = await import('../queues/ops-background.js');
+    res.status(200).json(await retryFailedJobs(req.params.name));
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'unknown_queue') {
+      res.status(404).json({ error: 'unknown_queue' });
+      return;
+    }
+    next(error);
+  }
+});
+
+catalogRouter.post('/api/ops/queues/:name/clean-completed', requireRole('operator', 'admin'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { cleanCompletedJobs } = await import('../queues/ops-background.js');
+    res.status(200).json(await cleanCompletedJobs(req.params.name));
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'unknown_queue') {
+      res.status(404).json({ error: 'unknown_queue' });
+      return;
+    }
+    next(error);
+  }
+});
+
 catalogRouter.get('/api/dead-letters', requireRole('operator', 'admin'), async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const { listOpenDeadLetters } = await import('../queues/dead-letters.js');

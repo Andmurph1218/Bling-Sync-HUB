@@ -33,6 +33,7 @@ import {
   Sparkles,
   ScanSearch,
   PackageX,
+  Activity,
 } from 'lucide-react';
 import { apiFetch } from '../utils/api-client';
 import { ThemeToggle } from './theme-toggle';
@@ -171,6 +172,7 @@ const NAV_ITEMS: NavItem[] = [
   { group: 'qualidade', href: '/fiscal/ncm', label: 'Classificação fiscal', shortLabel: 'NCM', icon: FileCheck2, allowedRoles: ['admin', 'fiscal_approver'], permission: 'fiscal:approve_ncm', isSubItem: true },
   { group: 'qualidade', href: '/admin/imports', label: 'Importações', shortLabel: 'Imports', icon: ClipboardList, allowedRoles: ['admin'] },
   { group: 'qualidade', href: '/qualidade-margem', label: 'Saúde e margem', shortLabel: 'Margem', icon: TrendingUp, allowedRoles: ['admin', 'fiscal_approver', 'operator'] },
+  { group: 'sistema', href: '/processamento', label: 'Processamento em Background', shortLabel: 'Process.', icon: Activity, allowedRoles: ['admin', 'operator'] },
   { group: 'sistema', href: '/auditoria', label: 'Auditoria', shortLabel: 'Auditoria', icon: History, allowedRoles: ['admin', 'fiscal_approver'], permission: 'audit:read' },
   { group: 'sistema', href: '/configuracoes', label: 'Configurações', shortLabel: 'Config.', icon: Settings, allowedRoles: ['admin'], anyPermission: ['settings:manage_general', 'settings:manage_users', 'settings:manage_notifications', 'settings:manage_webhooks', 'settings:manage_security'] },
   { group: 'sistema', href: '/configuracoes/geral', label: 'Geral', shortLabel: 'Geral', icon: Settings, allowedRoles: ['admin'], permission: 'settings:manage_general', isSubItem: true },
@@ -242,6 +244,7 @@ function NavItems({ items, collapsed }: { items: NavItem[]; collapsed: boolean }
                       }`}
                     />
                     {!collapsed && <span className="truncate">{item.label}</span>}
+                    {item.href === '/processamento' && <QueueFailureBadge />}
                   </Link>
                 );
               })}
@@ -250,6 +253,31 @@ function NavItems({ items, collapsed }: { items: NavItem[]; collapsed: boolean }
         );
       })}
     </>
+  );
+}
+
+/** Badge vermelho no menu quando há jobs falhos nas filas/lotes. Atualiza a cada 30 s. */
+function QueueFailureBadge() {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const read = () => {
+      void apiFetch<{ count: number }>('/api/ops/failures/count')
+        .then((data) => { if (alive) setCount(data.count); })
+        .catch(() => undefined);
+    };
+    read();
+    const timer = setInterval(read, 30_000);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
+  if (count <= 0) return null;
+  return (
+    <span
+      className="ml-auto inline-flex min-w-5 items-center justify-center rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white"
+      title={`${count} job(s) com falha nas filas/lotes`}
+    >
+      {count > 99 ? '99+' : count}
+    </span>
   );
 }
 

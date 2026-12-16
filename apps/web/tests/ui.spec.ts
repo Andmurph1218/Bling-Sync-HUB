@@ -139,6 +139,11 @@ async function fixtures(page: Page, theme: 'light' | 'dark') {
         { id: 'd3', queue: 'ai-enrichment-queue', label: 'Enriquecimento IA', error: 'This model models/gemini-2.5-flash is no longer available (404)', attempts: 3 },
       ],
     };
+    else if (path === '/api/ops/failures/count') data = { count: 0, queues: 0 };
+    else if (path === '/api/ops/background') data = {
+      queues: [], runningBatches: [], recentBatches: [],
+      crons: [], sync: null, failedTotal: 0, aiBatchSize: 200,
+    };
     else if (path === '/api/dead-letters/dismiss-queue') data = { dismissed: 3, failedJobsRemoved: 44 };
     else if (path === '/api/dead-letters/replay-queue') data = { replayed: 3, results: [] };
     else if (path === '/api/admin/catalog/broken-format-products' && url.searchParams.get('idsOnly') === 'true') data = {
@@ -872,4 +877,75 @@ test('ficha: produto sem categoria no Bling mostra aviso', async ({ page }) => {
 
   await expect(page.getByText('Sem categoria no Bling')).toBeVisible();
   await expect(page.getByText('Corrija o cadastro no Bling e aguarde o sync.')).toBeVisible();
+});
+
+test('processamento: 4 seções com filas, lotes, crons e sync; ações por fila', async ({ page }) => {
+  await fixtures(page, 'light');
+  let retried = '';
+  await page.route('**/api/ops/background', (route) => route.fulfill({ json: {
+    queues: [
+      { queue: 'erp-sync-queue', label: 'Sync do ERP', waiting: 2, active: 1, delayed: 0, failed: 0, completed: 40, latencyMs: 320, available: true, jobs: [] },
+      { queue: 'ai-approval-queue', label: 'Aprovação IA', waiting: 5, active: 2, delayed: 1, failed: 3, completed: 120, latencyMs: 800, available: true,
+        jobs: [{ id: 'j9', name: 'approve', state: 'failed', failedReason: 'Bling 422: EAN inválido', processedOn: null, finishedOn: null }] },
+      { queue: 'erp-cleanup-queue', label: 'Limpeza ERP', waiting: 0, active: 0, delayed: 0, failed: 0, completed: 4, latencyMs: 500, available: true, jobs: [] },
+    ],
+    runningBatches: [{ id: 'b1', kind: 'ai_approval', label: 'Reenvio de descrição curta (100 itens)', status: 'running', total: 100, processed: 40, succeeded: 38, failed: 2, createdAt: '2026-12-16T00:00:00Z', finishedAt: null }],
+    recentBatches: [{ id: 'b0', kind: 'ai_approval', label: 'Aprovação em massa — Fiscal (10 itens)', status: 'done', total: 10, processed: 10, succeeded: 10, failed: 0, createdAt: '2026-12-15T10:00:00Z', finishedAt: '2026-12-15T10:05:00Z' }],
+    crons: [
+      { id: 'auto-enrich', label: 'Enriquecimento IA diário (03:00 e 12:00)', enabled: false, schedule: '0 3,12 * * *', nextRunAt: null, disabledReason: 'Desligado (config: AUTO_ENRICH_DAILY=false)' },
+      { id: 'dedup', label: 'Detector de duplicidades', enabled: true, schedule: 'a cada 6h', nextRunAt: null, disabledReason: null },
+    ],
+    sync: { status: 'processing', total: 12, processed: 4, page: 5, lastCompletedPage: 4, errorMessage: null, updatedAt: '2026-12-16T00:00:00Z' },
+    failedTotal: 5, aiBatchSize: 200,
+  } }));
+  await page.route('**/api/ops/queues/*/retry-failed', async (route) => {
+    retried = route.request().url();
+    await route.fulfill({ json: { retried: 3 } });
+  });
+  await page.goto(`${base}/processamento`);
+
+  await expect(page.getByRole('heading', { name: 'Processamento em Background' })).toBeVisible();
+  await expect(page.locator('section[aria-label="Filas BullMQ"]')).toBeVisible();
+  await expect(page.getByText('Aprovação IA', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('erp-cleanup-queue')).toBeVisible();
+  await expect(page.getByText('Reenvio de descrição curta (100 itens)')).toBeVisible();
+  await expect(page.getByText('Aprovação em massa — Fiscal (10 itens)')).toBeVisible();
+  await expect(page.locator('section[aria-label="Rotinas agendadas"]')).toBeVisible();
+  await expect(page.getByText(/Desligado \(config/)).toBeVisible();
+  await expect(page.locator('section[aria-label="Sync completo do ERP"]')).toBeVisible();
+  await expect(page.getByText('sincronizando')).toBeVisible();
+
+  // Expandir linha mostra o último job falho.
+  await page.getByRole('button', { name: /Aprovação IA/ }).click();
+  await expect(page.getByText('Bling 422: EAN inválido')).toBeVisible();
+
+  // Reprocessar falhos dispara POST na fila certa.
+  await page.getByRole('button', { name: 'Reprocessar falhos' }).click();
+  await expect.poll(() => retried).toContain('/api/ops/queues/ai-approval-queue/retry-failed');
+
+  const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(axe.violations.map(issue => ({ id: issue.id, targets: issue.nodes.map(node => node.target) }))).toEqual([]);
+});
+
+test('problemas: banner de jobs falhos leva ao processamento e FILAS saiu', async ({ page }) => {
+  await fixtures(page, 'light');
+  await page.route('**/api/ops/failures/count', (route) => route.fulfill({ json: { count: 7, queues: 2 } }));
+  await page.route('**/api/problems/panel', (route) => route.fulfill({ json: { groups: [], counts: {} } }));
+  await page.goto(`${base}/problemas`);
+
+  await expect(page.getByText(/7 jobs falharam em 2 filas/)).toBeVisible();
+  await expect(page.getByRole('link', { name: 'ver em Processamento em Background' })).toHaveAttribute('href', '/processamento');
+  await expect(page.locator('section[aria-label="Filas"]')).toHaveCount(0);
+});
+
+test('problemas: tudo saudável mostra o empty state', async ({ page }) => {
+  await fixtures(page, 'light');
+  await page.route('**/api/problems/panel', (route) => route.fulfill({ json: { groups: [], counts: {} } }));
+  await page.route('**/api/dead-letters', (route) => route.fulfill({ json: { items: [] } }));
+  await page.route('**/api/ops/queues', (route) => route.fulfill({ json: { queues: [], syncAlert: null, stuckPublishes: [] } }));
+  await page.route('**/api/duplicates', (route) => route.fulfill({ json: { items: [] } }));
+  await page.route('**/api/divergences', (route) => route.fulfill({ json: { items: [] } }));
+  await page.goto(`${base}/problemas`);
+
+  await expect(page.getByText('Nenhum problema aberto. Canais saudáveis.')).toBeVisible();
 });
