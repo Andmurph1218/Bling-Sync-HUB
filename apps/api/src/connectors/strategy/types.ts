@@ -80,10 +80,23 @@ export interface CreateProductDTO {
 export const STOCK_LAUNCH_WARNING = 'Produto criado no ERP, mas falha ao lançar estoque inicial';
 
 export class ErpRejectedError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly httpStatus?: number
+  ) {
     super(message);
     this.name = 'ErpRejectedError';
   }
+}
+
+/** 4xx do Bling = recusa de validação: não adianta retentar sem corrigir o cadastro. */
+export function isErpValidationRejection(error: unknown): boolean {
+  return (
+    error instanceof ErpRejectedError &&
+    error.httpStatus !== undefined &&
+    error.httpStatus >= 400 &&
+    error.httpStatus < 500
+  );
 }
 
 export const ERP_POST_TIMEOUT_MESSAGE =

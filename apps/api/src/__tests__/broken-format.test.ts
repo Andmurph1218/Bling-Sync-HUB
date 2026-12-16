@@ -115,7 +115,7 @@ describe('cadastro quebrado no Bling', () => {
     expect(res.status).toBe(200);
     expect(res.body.total).toBe(5);
     expect(res.body.pageSize).toBe(100);
-    expect(res.body.counts).toEqual({ V_sem_variacoes: 3, E_sem_componentes: 1, variacoes_com_erro: 1, total: 5 });
+    expect(res.body.counts).toEqual({ V_sem_variacoes: 3, E_sem_componentes: 1, variacoes_com_erro: 1, erro_erp: 0, total: 5 });
     const byErp = Object.fromEntries(res.body.items.map((item: { erpId: string }) => [item.erpId, item]));
     expect(Object.keys(byErp).sort()).toEqual(['1001', '1002', '1004', '1006', '1007']);
     expect(byErp['1004']).toMatchObject({ reason: 'variacoes_com_erro', blingStatus: 'active', pendingSuggestions: 1 });

@@ -528,7 +528,7 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
     const lookup = await this.get<{ data?: Array<{ id?: number | string | null; codigo?: string | null }> }>(
       `/produtos?codigo=${encodeURIComponent(sku)}`
     );
-    if (lookup.status >= 400) throw new ErpRejectedError(blingRejectionMessage(lookup.data, lookup.status));
+    if (lookup.status >= 400) throw new ErpRejectedError(blingRejectionMessage(lookup.data, lookup.status), lookup.status);
     const listed = lookup.data.data ?? [];
     if (blingSkuAlreadyListed(listed, sku)) {
       const match = listed.find((row) => (row.codigo ?? '').trim().toLowerCase() === sku.toLowerCase()) ?? listed[0];
@@ -551,7 +551,7 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
         localizacao: '',
       },
     });
-    if (created.status >= 400) throw new ErpRejectedError(blingRejectionMessage(created.data, created.status));
+    if (created.status >= 400) throw new ErpRejectedError(blingRejectionMessage(created.data, created.status), created.status);
     const identity = blingRecordToErpIdentity({ id: created.data?.data?.id, codigo: sku });
     if (!identity.erpId) {
       throw new ErpRejectedError('O ERP não devolveu o ID do produto.');
@@ -575,7 +575,7 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
   async setSituation(externalId: string, situacao: 'A' | 'I'): Promise<void> {
     const path = `/produtos/${encodeURIComponent(externalId)}/situacoes`;
     const res = await this.call<unknown>('PATCH', path, { situacao });
-    if (res.status >= 400) throw new ErpRejectedError(blingRejectionMessage(res.data, res.status));
+    if (res.status >= 400) throw new ErpRejectedError(blingRejectionMessage(res.data, res.status), res.status);
   }
 
   /**
@@ -600,7 +600,7 @@ export class LiveBlingCatalogReader implements BlingCatalogReader {
     if (Object.keys(body).length === 0) return;
     const path = `/produtos/${encodeURIComponent(externalId)}`;
     const res = await this.call<unknown>('PATCH', path, body);
-    if (res.status >= 400) throw new ErpRejectedError(blingRejectionMessage(res.data, res.status));
+    if (res.status >= 400) throw new ErpRejectedError(blingRejectionMessage(res.data, res.status), res.status);
   }
 }
 

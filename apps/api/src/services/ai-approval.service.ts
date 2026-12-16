@@ -1,6 +1,8 @@
 import { loadConnectors } from '../connectors/load.js';
 import { activeErpConnector } from '../connectors/strategy/factory.js';
+import { isErpValidationRejection } from '../connectors/strategy/types.js';
 import { query, withTransaction } from '../db/pool.js';
+import { invalidateBrokenFormatCache } from './broken-format.service.js';
 import { deriveShortDescription } from './short-description.js';
 
 export interface SuggestionRow {
@@ -166,7 +168,8 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
 
   // SEO (tags/meta/slug) não existe no produto do Bling v3: fica só no espelho do HUB.
   const erp = await writableErp();
-  await erp.updateProductData!(suggestion.erp_id, {
+  try {
+    await erp.updateProductData!(suggestion.erp_id, {
     ncm: suggestion.suggested_ncm ?? undefined,
     description: suggestion.suggested_description ?? undefined,
     shortDescription: shortDescription ?? undefined,
@@ -175,7 +178,22 @@ export async function approveSuggestion(id: string, reviewerId: string | null): 
     dimensions: suggestion.suggested_dimensions ?? undefined,
     brand: suggestion.suggested_brand ?? undefined,
     ean: suggestion.suggested_ean ?? undefined,
-  });
+    });
+  } catch (error) {
+    // 4xx do Bling = recusa de validação (GTIN/EAN, tipo, SKU duplicado, CEST…).
+    // Retentar sem corrigir o cadastro só repete o erro: a sugestão sai de
+    // 'pending' e o produto aparece na aba Cadastro Quebrado com o motivo.
+    if (isErpValidationRejection(error)) {
+      await query(
+        `UPDATE ai_enrichment_suggestions
+         SET status = 'blocked', blocked_at = now(), blocked_reason = $2
+         WHERE id = $1 AND status = 'pending'`,
+        [id, (error as Error).message]
+      );
+      invalidateBrokenFormatCache();
+    }
+    throw error;
+  }
 
   await withTransaction(async (client) => {
     await client.query(
@@ -303,7 +321,7 @@ export async function resendDescription(id: string): Promise<{ id: string; resen
   } catch (error) {
     // Formato quebrado (local ou recusado pelo Bling) não melhora com nova tentativa:
     // sai de 'needs_resend' para 'rejected_local' e libera a proteção do upsert.
-    if (error instanceof Error && BROKEN_FORMAT_ERROR.test(error.message)) {
+    if (error instanceof Error && (BROKEN_FORMAT_ERROR.test(error.message) || isErpValidationRejection(error))) {
       await query(
         `UPDATE ai_enrichment_suggestions SET bling_sync_status = 'rejected_local', bling_synced_at = now()
          WHERE id = $1 AND bling_sync_status = 'needs_resend'`,
@@ -373,7 +391,7 @@ export async function resendShortDescription(id: string): Promise<ShortResendOut
   try {
     await erp.updateProductData!(suggestion.erp_id, { shortDescription: short });
   } catch (error) {
-    if (error instanceof Error && BROKEN_FORMAT_ERROR.test(error.message)) await mark('rejected_local');
+    if (error instanceof Error && (BROKEN_FORMAT_ERROR.test(error.message) || isErpValidationRejection(error))) await mark('rejected_local');
     throw error;
   }
   await mark('sent', short);

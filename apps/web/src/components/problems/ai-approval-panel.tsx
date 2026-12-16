@@ -311,6 +311,9 @@ export function AiApprovalPanel({
           </button>
         ))}
       </div>
+      <p className="text-[11px] text-text-muted">
+        Cada produto pode ter sugestões em mais de uma aba. Os números refletem os campos faltantes por produto.
+      </p>
 
       {approval && (
         <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3" role="status">

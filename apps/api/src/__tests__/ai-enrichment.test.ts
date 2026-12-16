@@ -810,4 +810,75 @@ describe('fila e rotas de enriquecimento por IA', () => {
     expect(second.body.skipped).toBe(1);
     expect(erpCalls.length).toBe(before);
   });
+
+  it('4xx do Bling na aprovação → sugestão blocked, produto vai p/ Cadastro Quebrado; sync novo desbloqueia', async () => {
+    erpError = new ErpRejectedError('GTIN/EAN inválido, motivo: Dígito verificador inválido para o formato GTIN/EAN-13', 422);
+    try {
+      const productId = await insertProduct({ erpId: '980', sku: 'BLK-1' });
+      const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);
+      const res = await request(app)
+        .post('/api/admin/ai/suggestions/approve-batch')
+        .set('Cookie', cookies.get('admin')!)
+        .send({ ids: [suggestionId!] });
+      expect(res.body.queued).toBe(1);
+
+      const s = await query<{ status: string; blocked_reason: string }>(
+        `SELECT status, blocked_reason FROM ai_enrichment_suggestions WHERE id::text = $1`,
+        [suggestionId!]
+      );
+      expect(s.rows[0].status).toBe('blocked');
+      expect(s.rows[0].blocked_reason).toContain('GTIN/EAN');
+
+      // Sai da lista/contadores da Aprovação IA e aparece na aba de quebrados.
+      const approval = await request(app)
+        .get('/api/admin/ai/suggestions?status=pending&tab=name')
+        .set('Cookie', cookies.get('admin')!);
+      expect(approval.body.items.map((item: { erp_id: string }) => item.erp_id)).not.toContain('980');
+
+      const broken = await request(app)
+        .get('/api/admin/catalog/broken-format-products?pageSize=200')
+        .set('Cookie', cookies.get('admin')!);
+      const row = broken.body.items.find((item: { erpId: string }) => item.erpId === '980');
+      expect(row).toMatchObject({ reason: 'erro_erp', blingStatus: 'active' });
+      expect(row.reasonLabel).toContain('GTIN/EAN');
+
+      // Sync traz cadastro novo (erp_snapshot_at > blocked_at) → volta a pending.
+      await query(`UPDATE master_products SET erp_snapshot_at = now() + interval '1 hour' WHERE id::text = $1`, [productId]);
+      (await import('../services/broken-format.service.js')).invalidateBrokenFormatCache();
+      const broken2 = await request(app)
+        .get('/api/admin/catalog/broken-format-products?pageSize=200')
+        .set('Cookie', cookies.get('admin')!);
+      expect(broken2.body.items.some((item: { erpId: string }) => item.erpId === '980')).toBe(false);
+      const s2 = await query<{ status: string }>(
+        `SELECT status FROM ai_enrichment_suggestions WHERE id::text = $1`,
+        [suggestionId!]
+      );
+      expect(s2.rows[0].status).toBe('pending');
+    } finally {
+      erpError = null;
+    }
+  });
+
+  it('5xx do Bling na aprovação não bloqueia: a sugestão continua pending', async () => {
+    erpError = new ErpRejectedError('Um erro interno aconteceu enquanto processávamos sua requisição.', 500);
+    try {
+      const productId = await insertProduct({ erpId: '981', sku: 'BLK-2' });
+      const { suggestionId } = await processAiEnrichmentJob(productId, fakeService as never);
+      await request(app)
+        .post('/api/admin/ai/suggestions/approve-batch')
+        .set('Cookie', cookies.get('admin')!)
+        .send({ ids: [suggestionId!] });
+      const s = await query<{ status: string }>(
+        `SELECT status FROM ai_enrichment_suggestions WHERE id::text = $1`,
+        [suggestionId!]
+      );
+      expect(s.rows[0].status).toBe('pending');
+      const broken = await request(app)
+        .get('/api/admin/catalog/broken-format-products?pageSize=200')
+        .set('Cookie', cookies.get('admin')!);
+      expect(broken.body.items.some((item: { erpId: string }) => item.erpId === '981')).toBe(false);
+    } finally {
+      erpError = null;
+    }
+  });
 });

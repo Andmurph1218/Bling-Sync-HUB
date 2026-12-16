@@ -20,12 +20,13 @@ import { logger } from '../lib/logger.js';
  * quebrado e as sugestões voltam a aparecer — sem nenhuma ação.
  */
 
-export type BrokenReason = 'V_sem_variacoes' | 'E_sem_componentes' | 'variacoes_com_erro';
+export type BrokenReason = 'V_sem_variacoes' | 'E_sem_componentes' | 'variacoes_com_erro' | 'erro_erp';
 
 export const BROKEN_REASON_LABEL: Record<BrokenReason, string> = {
   V_sem_variacoes: 'Com variações, sem nenhuma variação',
   E_sem_componentes: 'Com composição, sem componentes',
   variacoes_com_erro: 'Bling recusou as variações',
+  erro_erp: 'Bling recusou o cadastro (4xx)',
 };
 
 const REJECTED_PATTERNS = [
@@ -46,8 +47,9 @@ const BROKEN_SQL = `
              CASE WHEN rj.empty_structure AND rj.composition THEN 'E_sem_componentes'
                   WHEN rj.empty_structure THEN 'V_sem_variacoes'
                   ELSE 'variacoes_com_erro' END
+           WHEN bl.product_id IS NOT NULL AND (mp.erp_snapshot_at IS NULL OR mp.erp_snapshot_at <= bl.last_blocked) THEN 'erro_erp'
          END AS reason,
-         rj.last_error
+         COALESCE(rj.last_error, bl.blocked_reason) AS last_error
   FROM master_products mp
   LEFT JOIN (
     SELECT s.product_id, max(i.processed_at) AS last_fail, max(i.error) AS last_error,
@@ -58,9 +60,15 @@ const BROKEN_SQL = `
     WHERE i.status = 'failed' AND (${REJECTED_PATTERNS})
     GROUP BY s.product_id
   ) rj ON rj.product_id = mp.id
+  LEFT JOIN (
+    SELECT s.product_id, max(s.blocked_at) AS last_blocked, max(s.blocked_reason) AS blocked_reason
+    FROM ai_enrichment_suggestions s
+    WHERE s.status = 'blocked'
+    GROUP BY s.product_id
+  ) bl ON bl.product_id = mp.id
   WHERE mp.catalog_status = 'active' AND mp.archived_at IS NULL
     AND trim(mp.erp_id) <> ''
-    AND (mp.last_bling_snapshot->>'formato' IN ('V', 'E') OR rj.product_id IS NOT NULL)`;
+    AND (mp.last_bling_snapshot->>'formato' IN ('V', 'E') OR rj.product_id IS NOT NULL OR bl.product_id IS NOT NULL)`;
 
 interface BrokenRow {
   product_id: string;
@@ -81,6 +89,25 @@ export function invalidateBrokenFormatCache(): void {
  */
 export async function brokenFormatProducts(): Promise<Map<string, { reason: BrokenReason; lastError: string | null }>> {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.map;
+  // Auto-unblock: snapshot novo (erp_snapshot_at > blocked_at) indica que o
+  // cadastro foi corrigido no Bling — a sugestão volta para 'pending'.
+  // Em duas consultas: pg-mem não resolve UPDATE ... FROM nem subquery
+  // correlacionada no UPDATE.
+  const releasable = await query<{ id: string }>(
+    `SELECT s.id::text AS id
+     FROM ai_enrichment_suggestions s
+     JOIN master_products mp ON mp.id::text = s.product_id::text
+     WHERE s.status = 'blocked'
+       AND mp.erp_snapshot_at IS NOT NULL AND mp.erp_snapshot_at > s.blocked_at`
+  );
+  for (const row of releasable.rows) {
+    await query(
+      `UPDATE ai_enrichment_suggestions
+       SET status = 'pending', blocked_at = NULL, blocked_reason = NULL
+       WHERE status = 'blocked' AND id::text = $1`,
+      [row.id]
+    );
+  }
   const rows = await query<BrokenRow>(BROKEN_SQL);
   const map = new Map<string, { reason: BrokenReason; lastError: string | null }>();
   for (const row of rows.rows) {
@@ -95,7 +122,7 @@ export async function brokenFormatProductIds(): Promise<string[]> {
 }
 
 export function brokenCounts(map: Map<string, { reason: BrokenReason }>): Record<BrokenReason, number> & { total: number } {
-  const counts = { V_sem_variacoes: 0, E_sem_componentes: 0, variacoes_com_erro: 0, total: map.size };
+  const counts = { V_sem_variacoes: 0, E_sem_componentes: 0, variacoes_com_erro: 0, erro_erp: 0, total: map.size };
   for (const item of map.values()) counts[item.reason] += 1;
   return counts;
 }
@@ -152,7 +179,7 @@ export async function listBrokenFormatProducts(options: { page: number; pageSize
   const suggestions = await query<{ product_id: string; pending: number; first_id: string | null }>(
     `SELECT s.product_id::text AS product_id, count(*)::int AS pending, min(s.id::text) AS first_id
      FROM ai_enrichment_suggestions s
-     WHERE s.status = 'pending' AND s.product_id::text = ANY($1::text[])
+     WHERE s.status IN ('pending', 'blocked') AND s.product_id::text = ANY($1::text[])
      GROUP BY s.product_id`,
     [rows.rows.map((row) => row.id)]
   );
@@ -171,7 +198,11 @@ export async function listBrokenFormatProducts(options: { page: number; pageSize
         name: row.name,
         formato: row.formato,
         reason: info?.reason ?? null,
-        reasonLabel: info ? BROKEN_REASON_LABEL[info.reason] : null,
+        reasonLabel: info
+          ? info.reason === 'erro_erp' && info.lastError
+            ? `Bling recusou o cadastro: ${info.lastError}`
+            : BROKEN_REASON_LABEL[info.reason]
+          : null,
         blingStatus: status,
         blingError: status === 'error' ? row.bling_sync_error ?? info?.lastError ?? null : null,
         blingStatusAt: row.bling_sync_at ? new Date(row.bling_sync_at).toISOString() : null,
