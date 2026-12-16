@@ -39,7 +39,8 @@ const home = {
 const geminiUsageFixture = {
   day: '2026-12-15', calls: 2480, tokens: 3_100_000, costBrl: 4.37,
   limits: { calls: 3000, tokens: 5_000_000 }, pctCalls: 83, pctTokens: 62,
-  near: true, capReached: false, anomaly: false, average7dBrl: 6.1, resumeAt: null, autoEnrich: false,
+  near: true, capReached: false, anomaly: false, average7dBrl: 6.1, resumeAt: null,
+  resetAt: new Date(Date.now() + 5 * 3600_000).toISOString(), autoEnrich: false,
 };
 const aiBacklogFixture = { totalActive: 32853, missingNcm: 300, missingDescription: 20000, pendingSuggestions: 2608, backlog: 22532, progressPct: 31 };
 const pilotFixture = {
@@ -190,8 +191,10 @@ for (const theme of ['light', 'dark'] as const) {
       await expect(backlog.getByRole('link', { name: /2\.608 sugestões aguardando aprovação/ })).toHaveAttribute('href', '/problemas?filtro=aprovacao-ia');
       // Consumo do Gemini contra o hard cap; em 80% aparece o toast de alerta.
       const usage = backlog.getByLabel('Consumo do Gemini hoje');
-      await expect(usage).toContainText('2.480 chamadas · 3,1 mi tokens · ~R$');
-      await expect(usage).toContainText('Limite: 3.000 chamadas / 5 mi tokens (83%)');
+      await expect(usage).toContainText('Chamadas: 2.480 / 3.000 (83%)');
+      await expect(usage).toContainText('Tokens: 3,1 mi / 5 mi (62%)');
+      await expect(usage).toContainText('Custo: ~R$');
+      await expect(usage).toContainText('Reset em');
       await expect(usage).toContainText('enriquecimento automático desligado');
       await expect(page.getByText('Gemini: 80% do limite diário')).toBeVisible();
       const channelsCard = page.getByRole('region', { name: 'Canais' });
@@ -423,7 +426,7 @@ test('processamento: Rodar agora do enriquecimento abre modal com lote, tempo e 
   await fixtures(page, 'dark');
   await page.route('**/api/ops/background', (route) => route.fulfill({ json: {
     queues: [], runningBatches: [], recentBatches: [], sync: null, failedTotal: 0, aiBatchSize: 500,
-    aiEnrich: { batchSize: 500, priceInputUsdPerMTok: 0.41, priceOutputUsdPerMTok: 1.64, usdBrl: 5.5, dailyCallLimit: 3000, dailyTokenLimit: 5000000, batchApiMin: 100 },
+    aiEnrich: { batchSize: 500, priceInputUsdPerMTok: 0.41, priceOutputUsdPerMTok: 1.64, usdBrl: 5.5, dailyCallLimit: 3000, dailyTokenLimit: 5000000, batchApiMin: 100, candidates: 500 },
     crons: [
       { id: 'auto-enrich', label: 'Enriquecimento IA diário (03:00 e 12:00)', enabled: true, schedule: '0 3,12 * * *', nextRunAt: null, disabledReason: null },
       { id: 'dedup', label: 'Detector de duplicidades', enabled: true, schedule: 'a cada 6h', nextRunAt: null, disabledReason: null },
@@ -452,6 +455,63 @@ test('processamento: Rodar agora do enriquecimento abre modal com lote, tempo e 
   await page.getByRole('button', { name: 'Confirmar e Disparar', exact: true }).click();
   await enqueue;
   await expect(page.getByRole('status').filter({ hasText: 'Execução manual disparada' })).toBeVisible();
+});
+
+test('processamento: hard cap atingido mostra banner e Forçar liberação com segunda confirmação (?force=true)', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await fixtures(page, 'dark');
+  await page.route('**/api/ops/background', (route) => route.fulfill({ json: {
+    queues: [], runningBatches: [], recentBatches: [], sync: null, failedTotal: 0, aiBatchSize: 500,
+    aiEnrich: { batchSize: 500, priceInputUsdPerMTok: 0.41, priceOutputUsdPerMTok: 1.64, usdBrl: 5.5, dailyCallLimit: 3000, dailyTokenLimit: 5000000, batchApiMin: 100, candidates: 7361 },
+    crons: [
+      { id: 'auto-enrich', label: 'Enriquecimento IA diário (03:00 e 12:00)', enabled: true, schedule: '0 3,12 * * *', nextRunAt: null, disabledReason: null },
+    ],
+  } }));
+  await page.route('**/api/admin/ai/usage', (route) => route.fulfill({ json: {
+    calls: 3000, tokens: 4900000, costBrl: 19.16, limits: { calls: 3000, tokens: 5000000 },
+    pctCalls: 100, pctTokens: 98, capReached: true, resumeAt: new Date(Date.now() + 3 * 3600_000).toISOString(),
+  } }));
+  await page.goto(`${base}/processamento`);
+
+  const section = page.locator('section[aria-label="Rotinas agendadas"]');
+  await section.getByRole('button', { name: 'Rodar agora' }).first().click();
+  const dialog = page.getByRole('dialog', { name: /Enriquecimento IA diário/ });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('Hard cap atingido hoje');
+  await expect(dialog).toContainText('3.000 calls');
+  await expect(dialog).toContainText('meia-noite do Pacífico');
+  await expect(dialog.getByRole('button', { name: 'Confirmar e Disparar', exact: true })).toHaveCount(0);
+
+  // Primeiro clique pede confirmação; o segundo dispara com ?force=true.
+  const forceBtn = dialog.getByRole('button', { name: 'Forçar liberação agora' });
+  await forceBtn.click();
+  await expect(dialog).toContainText('Isso vai exceder o hard cap diário. Custo adicional estimado');
+  const enqueue = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === '/api/admin/ai/enrich-batch-catalog' &&
+    new URL(req.url()).searchParams.get('force') === 'true' && req.method() === 'POST');
+  await dialog.getByRole('button', { name: /Tem certeza\? Exceder o hard cap/ }).click();
+  await enqueue;
+  await expect(page.getByRole('status').filter({ hasText: 'forçada disparada' })).toBeVisible();
+});
+
+test('processamento: sem candidatos o modal mostra empty state sem botão de disparo', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await fixtures(page, 'dark');
+  await page.route('**/api/ops/background', (route) => route.fulfill({ json: {
+    queues: [], runningBatches: [], recentBatches: [], sync: null, failedTotal: 0, aiBatchSize: 500,
+    aiEnrich: { batchSize: 500, priceInputUsdPerMTok: 0.41, priceOutputUsdPerMTok: 1.64, usdBrl: 5.5, dailyCallLimit: 3000, dailyTokenLimit: 5000000, batchApiMin: 100, candidates: 0 },
+    crons: [
+      { id: 'auto-enrich', label: 'Enriquecimento IA diário (03:00 e 12:00)', enabled: true, schedule: '0 3,12 * * *', nextRunAt: null, disabledReason: null },
+    ],
+  } }));
+  await page.goto(`${base}/processamento`);
+
+  const section = page.locator('section[aria-label="Rotinas agendadas"]');
+  await section.getByRole('button', { name: 'Rodar agora' }).first().click();
+  const dialog = page.getByRole('dialog', { name: /Enriquecimento IA diário/ });
+  await expect(dialog).toContainText('Nenhum produto pendente para enriquecimento');
+  await expect(dialog.getByRole('button', { name: 'Confirmar e Disparar', exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'OK', exact: true })).toBeVisible();
 });
 
 for (const theme of ['light', 'dark'] as const) {

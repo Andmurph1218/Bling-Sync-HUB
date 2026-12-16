@@ -13,11 +13,12 @@ import {
   pollGeminiBatchesNow,
 } from '../queues/ai-enrichment-worker.js';
 import { env } from '../config/env.js';
+import { logger } from '../lib/logger.js';
 import { enqueueApprovalBatch, enqueueResendBatch, enqueueShortResendBatch, getApprovalBatchStatus } from '../queues/ai-approval-worker.js';
 import { approveSuggestion, brokenFormatReason, EMPTY_COMPOSITION_MESSAGE } from '../services/ai-approval.service.js';
 import { runDuplicateScan } from '../services/duplicate-detector.service.js';
 import { brokenFormatProductIds } from '../services/broken-format.service.js';
-import { GeminiUsageUnavailableError, nextPacificMidnight, usageAlerts } from '../services/gemini-usage.service.js';
+import { estimateCostBrl, GeminiUsageUnavailableError, grantGeminiCapOverride, nextPacificMidnight, usageAlerts } from '../services/gemini-usage.service.js';
 import { BatchInProgressError } from '../services/gemini-batch.service.js';
 import type { SuggestionRow } from '../services/ai-approval.service.js';
 
@@ -391,6 +392,7 @@ aiEnrichmentRouter.get('/api/admin/ai/usage', reader, async (_req: Request, res:
       average7dBrl: alerts.average7dBrl,
       last7: alerts.last7.map((day) => ({ day: day.day, calls: day.calls, costBrl: day.costBrl })),
       resumeAt: alerts.capReached ? nextPacificMidnight().toISOString() : null,
+      resetAt: nextPacificMidnight().toISOString(),
       autoEnrich: env.AUTO_ENRICH_DAILY,
       batchSize: env.AI_BATCH_SIZE,
     });
@@ -447,17 +449,51 @@ aiEnrichmentRouter.post('/api/admin/ai/fragile-scan', admin, async (_req: Reques
   }
 });
 
-aiEnrichmentRouter.post('/api/admin/ai/enrich-useful-batch', admin, async (_req: Request, res: Response, next: NextFunction) => {
+aiEnrichmentRouter.post('/api/admin/ai/enrich-useful-batch', admin, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    if (req.query.force === 'true') await forceCapOverride(req, 'ai_enrich_force_useful_batch');
     res.status(202).json(await enqueueUsefulBatch());
   } catch (error) {
     next(error);
   }
 });
 
-/** Lote em escala: ativos, não arquivados, sem NCM ou sem descrição — até AI_BATCH_SIZE. */
-aiEnrichmentRouter.post('/api/admin/ai/enrich-batch-catalog', admin, async (_req: Request, res: Response, next: NextFunction) => {
+/** `?force=true`: crédito extra no hard cap do dia + trilha em admin_audit_log. */
+async function forceCapOverride(req: Request, action: string): Promise<void> {
+  const override = await grantGeminiCapOverride(env.AI_BATCH_SIZE, env.AI_BATCH_SIZE * 1500);
+  await query(
+    `INSERT INTO admin_audit_log (actor_id, actor_name, action, details)
+     VALUES ($1, $2, $3, $4)`,
+    [
+      req.user?.id ?? null,
+      req.user?.name ?? req.user?.email ?? null,
+      action,
+      JSON.stringify({
+        batchSize: env.AI_BATCH_SIZE,
+        extraCalls: override.extraCalls,
+        extraTokens: override.extraTokens,
+        estimatedCostBrlMin: estimateCostBrl({ calls: 0, tokens: 0, input: 0, output: 0, cached: 0, batchInput: env.AI_BATCH_SIZE * 200, batchOutput: env.AI_BATCH_SIZE * 250 }),
+        estimatedCostBrlMax: estimateCostBrl({ calls: 0, tokens: 0, input: 0, output: 0, cached: 0, batchInput: env.AI_BATCH_SIZE * 500, batchOutput: env.AI_BATCH_SIZE * 600 }),
+      }),
+    ]
+  );
+  logger.warn('Lote de enriquecimento forçado acima do hard cap do Gemini', {
+    actor: req.user?.email ?? req.user?.id ?? 'desconhecido',
+    action,
+    batchSize: env.AI_BATCH_SIZE,
+    extraCalls: override.extraCalls,
+    extraTokens: override.extraTokens,
+  });
+}
+
+/**
+ * Lote em escala: ativos, não arquivados, sem NCM ou sem descrição — até
+ * AI_BATCH_SIZE. `?force=true` (admin) concede crédito extra no hard cap
+ * (batchSize calls + estimativa de tokens) e audita quem forçou.
+ */
+aiEnrichmentRouter.post('/api/admin/ai/enrich-batch-catalog', admin, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    if (req.query.force === 'true') await forceCapOverride(req, 'ai_enrich_force_batch');
     res.status(202).json(await enqueueAiTestBatch());
   } catch (error) {
     if (error instanceof BatchInProgressError) {

@@ -7,9 +7,11 @@ import {
   estimateCostBrl,
   GeminiDailyCapError,
   getUsage,
+  grantGeminiCapOverride,
   nextPacificMidnight,
   pacificDay,
   recordGeminiUsage,
+  remainingGeminiCalls,
   reserveGeminiCalls,
   setGeminiUsageStoreForTests,
   usageAlerts,
@@ -94,6 +96,25 @@ describe('hard cap diário do Gemini', () => {
     const error = await reserveGeminiCalls(1).catch((cause: unknown) => cause);
     expect(error).toBeInstanceOf(GeminiDailyCapError);
     expect((error as GeminiDailyCapError).resumeAt.getTime()).toBe(nextPacificMidnight().getTime());
+  });
+
+  it('override manual (?force) soma crédito extra ao cap do dia e devolve à reserva', async () => {
+    await reserveGeminiCalls(3);
+    await expect(reserveGeminiCalls(1)).rejects.toBeInstanceOf(GeminiDailyCapError);
+    expect(await remainingGeminiCalls()).toBe(0);
+
+    const granted = await grantGeminiCapOverride(500, 200_000);
+    expect(granted).toEqual({ extraCalls: 500, extraTokens: 200_000 });
+    expect(await remainingGeminiCalls()).toBe(500);
+    await reserveGeminiCalls(500);
+    await expect(reserveGeminiCalls(1)).rejects.toBeInstanceOf(GeminiDailyCapError);
+  });
+
+  it('override de tokens também liberta o cap de tokens', async () => {
+    await recordGeminiUsage({ prompt: 9_500, output: 500 });
+    await expect(reserveGeminiCalls(1)).rejects.toBeInstanceOf(GeminiDailyCapError);
+    await grantGeminiCapOverride(0, 50_000);
+    await reserveGeminiCalls(1);
   });
 
   it('custo: Batch API pela metade; alerta de 80% e de custo anômalo (> 2x a média de 7 dias)', async () => {

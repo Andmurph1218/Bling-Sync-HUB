@@ -121,7 +121,33 @@ export async function selectAiEnrichmentCandidates(limit: number): Promise<strin
   return rows.rows.map((row) => row.id);
 }
 
-/** Enfileira em blocos de 100 — protege o Redis/BullMQ de rajadas de milhares de jobs. */
+/** Total de candidatos do lote geral (mesmo WHERE de selectAiEnrichmentCandidates). */
+export async function countAiEnrichmentCandidates(): Promise<number> {
+  const cutoff = new Date(Date.now() - env.AI_SUGGESTION_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const rows = await query<{ n: string }>(
+    `SELECT count(*) AS n
+     FROM master_products mp
+     LEFT JOIN (
+       SELECT product_id, count(*) AS total,
+              bool_or(status = 'pending') AS has_pending,
+              max(reviewed_at) AS last_reviewed
+       FROM ai_enrichment_suggestions GROUP BY product_id
+     ) sg ON sg.product_id = mp.id
+     WHERE mp.catalog_status = 'active'
+       AND mp.archived_at IS NULL
+       AND trim(mp.erp_id) <> ''
+       AND (
+         mp.ncm IS NULL OR trim(mp.ncm) = ''
+         OR mp.description IS NULL OR trim(mp.description) = ''
+         OR mp.seo_slug IS NULL OR trim(mp.seo_slug) = ''
+         OR sg.total IS NULL
+       )
+       AND COALESCE(sg.has_pending, false) = false
+       AND (sg.last_reviewed IS NULL OR sg.last_reviewed < $1)`,
+    [cutoff]
+  );
+  return Number(rows.rows[0]?.n ?? 0);
+}
 async function enqueueInChunks(productIds: string[]): Promise<void> {
   for (let start = 0; start < productIds.length; start += AI_ENRICHMENT_ENQUEUE_CHUNK) {
     const chunk = productIds.slice(start, start + AI_ENRICHMENT_ENQUEUE_CHUNK);

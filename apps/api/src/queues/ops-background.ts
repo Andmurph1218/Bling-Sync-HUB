@@ -4,6 +4,7 @@ import { env } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
 import { medianLatencyMs } from './metrics.js';
+import { countAiEnrichmentCandidates } from './ai-enrichment-worker.js';
 
 /** Todas as filas BullMQ do HUB — inclusive as que não apareciam na tela de Problemas. */
 export const OPS_QUEUES = [
@@ -91,6 +92,8 @@ export interface OpsBackground {
     dailyCallLimit: number;
     dailyTokenLimit: number;
     batchApiMin: number;
+    /** Backlog do lote geral (produtos que ainda precisam passar pela IA). */
+    candidates: number;
   };
 }
 
@@ -352,7 +355,12 @@ export async function collectOpsBackground(
       }
     })
   );
-  const [batches, crons, sync] = await Promise.all([collectBatches(), collectCrons(overrides?.probes?.get('ai-enrichment-queue')), collectSync()]);
+  const [batches, crons, sync, aiCandidates] = await Promise.all([
+    collectBatches(),
+    collectCrons(overrides?.probes?.get('ai-enrichment-queue')),
+    collectSync(),
+    countAiEnrichmentCandidates().catch(() => 0),
+  ]);
   const failedTotal =
     queues.reduce((sum, queue) => sum + queue.failed, 0) +
     batches.running.reduce((sum, batch) => sum + batch.failed, 0);
@@ -372,6 +380,7 @@ export async function collectOpsBackground(
       dailyCallLimit: env.AI_DAILY_CALL_LIMIT,
       dailyTokenLimit: env.AI_DAILY_TOKEN_LIMIT,
       batchApiMin: env.AI_BATCH_API_MIN,
+      candidates: aiCandidates,
     },
   };
 }

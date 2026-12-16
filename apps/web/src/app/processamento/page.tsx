@@ -76,14 +76,19 @@ interface OpsBackground {
     dailyCallLimit: number;
     dailyTokenLimit: number;
     batchApiMin: number;
+    candidates: number;
   };
 }
 
 interface AiUsage {
   calls: number;
   tokens: number;
+  costBrl: number;
   limits: { calls: number; tokens: number };
+  pctCalls: number;
+  pctTokens: number;
   capReached: boolean;
+  resumeAt: string | null;
 }
 
 const JOB_STATE_LABEL: Record<string, string> = {
@@ -177,7 +182,7 @@ export default function ProcessamentoPage() {
     }
   }
 
-  async function runNow(cronId: string) {
+  async function runNow(cronId: string, force = false) {
     const endpoint =
       cronId === 'auto-enrich'
         ? '/api/admin/ai/enrich-batch-catalog'
@@ -188,8 +193,8 @@ export default function ProcessamentoPage() {
             : '/api/admin/reconcile-now';
     setBusy(`cron:${cronId}`);
     try {
-      await apiFetch(endpoint, { method: 'POST' });
-      setNotice('Execução manual disparada.');
+      await apiFetch(force ? `${endpoint}?force=true` : endpoint, { method: 'POST' });
+      setNotice(force ? 'Execução manual forçada disparada (acima do hard cap).' : 'Execução manual disparada.');
       void load();
     } catch {
       setNotice('Não foi possível disparar.');
@@ -394,6 +399,7 @@ export default function ProcessamentoPage() {
               busy={busy === `cron:${confirmCron.id}`}
               onCancel={close}
               onConfirm={() => { close(); void runNow(confirmCron.id); }}
+              onForce={() => { close(); void runNow(confirmCron.id, true); }}
             />
           )}
         </MountedOverlay>
@@ -409,6 +415,7 @@ function CronRunConfirm({
   busy,
   onCancel,
   onConfirm,
+  onForce,
 }: {
   cron: OpsCron;
   aiEnrich: OpsBackground['aiEnrich'] | null;
@@ -416,8 +423,24 @@ function CronRunConfirm({
   busy: boolean;
   onCancel: () => void;
   onConfirm: () => void;
+  onForce: () => void;
 }) {
   const isEnrich = cron.id === 'auto-enrich' || cron.id === 'enrich-useful';
+  const candidates = cron.id === 'enrich-useful' ? (cron.candidates ?? 0) : (aiEnrich?.candidates ?? 0);
+  const [forceConfirm, setForceConfirm] = useState(false);
+  if (isEnrich && aiEnrich && candidates === 0) {
+    return (
+      <div>
+        <h2 className="text-base font-semibold text-text-primary">Rodar agora: {cron.label}</h2>
+        <p className="mt-2 text-sm text-text-muted" role="status">
+          Nenhum produto pendente para enriquecimento. Todos os produtos ativos já passaram pelo enriquecimento de IA.
+        </p>
+        <div className="mt-6 flex justify-end gap-2">
+          <Button variant="primary" onClick={onCancel}>OK</Button>
+        </div>
+      </div>
+    );
+  }
   if (!isEnrich || !aiEnrich) {
     return (
       <div>
@@ -449,6 +472,9 @@ function CronRunConfirm({
   const callsLeft = aiUsage ? Math.max(0, aiUsage.limits.calls - aiUsage.calls) : null;
   const exceedsCalls = callsLeft !== null && batchSize > callsLeft;
   const exceeds = exceedsCalls || (aiUsage?.capReached ?? false);
+  const resetLabel = aiUsage?.resumeAt
+    ? new Date(aiUsage.resumeAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+    : null;
 
   return (
     <div>
@@ -481,13 +507,35 @@ function CronRunConfirm({
         </p>
       )}
       {exceeds && (
-        <p className="mt-3 rounded-lg border border-rose-600/40 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-800 dark:text-rose-200" role="alert">
-          O lote excede o limite diário restante — não será disparado.
-        </p>
+        <div className="mt-3 rounded-lg border border-amber-600/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200" role="alert">
+          <p className="font-semibold">
+            Hard cap atingido hoje: {aiUsage ? `${aiUsage.calls.toLocaleString('pt-BR')} calls / ${aiUsage.tokens.toLocaleString('pt-BR')} tokens / ${fmtBrl(aiUsage.costBrl)}` : '—'}
+            {aiUsage && ` (${aiUsage.pctCalls}% calls · ${aiUsage.pctTokens}% tokens do limite diário)`}.
+            {' '}O próximo lote automático roda {resetLabel ? `às ${resetLabel}` : 'após o reset'} (reset do hard cap à meia-noite do Pacífico).
+          </p>
+          <p className="mt-1">O lote excede o limite diário restante — o disparo normal não será feito.</p>
+          {forceConfirm && (
+            <p className="mt-2 font-semibold">
+              Isso vai exceder o hard cap diário. Custo adicional estimado: {fmtBrl(brl(costMinUsd))} a {fmtBrl(brl(costMaxUsd))} para {batchSize.toLocaleString('pt-BR')} produtos. Tem certeza?
+            </p>
+          )}
+        </div>
       )}
-      <div className="mt-6 flex justify-end gap-2">
+      <div className="mt-6 flex flex-wrap justify-end gap-2">
         <Button onClick={onCancel}>Cancelar</Button>
-        <Button variant="primary" onClick={onConfirm} disabled={busy || exceeds}>Confirmar e Disparar</Button>
+        {exceeds && (
+          <Button
+            variant="secondary"
+            className="border border-amber-600/60 text-amber-800 hover:bg-amber-500/10 dark:text-amber-200"
+            onClick={() => (forceConfirm ? onForce() : setForceConfirm(true))}
+            disabled={busy}
+          >
+            {forceConfirm ? 'Tem certeza? Exceder o hard cap' : 'Forçar liberação agora'}
+          </Button>
+        )}
+        {!exceeds && (
+          <Button variant="primary" onClick={onConfirm} disabled={busy}>Confirmar e Disparar</Button>
+        )}
       </div>
     </div>
   );

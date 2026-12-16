@@ -19,6 +19,8 @@ export interface GeminiUsage {
   batchFallback?: boolean;
   average7dBrl: number;
   resumeAt: string | null;
+  /** Próximo reset do hard cap (meia-noite do Pacífico), sempre preenchido. */
+  resetAt?: string | null;
   autoEnrich: boolean;
 }
 
@@ -56,22 +58,45 @@ export function geminiUsageAlert(usage: GeminiUsage): { title: string; body: str
   return null;
 }
 
+function resetCountdown(resetAt: string | null | undefined): string | null {
+  const ms = resetAt ? new Date(resetAt).getTime() - Date.now() : NaN;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const totalMin = Math.ceil(ms / 60_000);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return h > 0 ? `~${h}h ${String(m).padStart(2, '0')}min` : `~${m}min`;
+}
+
+function MetricRow({ label, used, limit, pct }: { label: string; used: string; limit: string; pct: number }) {
+  const hot = pct >= 80;
+  return (
+    <p className={`tabular-nums ${hot ? 'font-semibold text-rose-700 dark:text-rose-300' : ''}`}>
+      {label}: {used} / {limit} ({pct}%){pct >= 100 && ' — limite atingido'}
+    </p>
+  );
+}
+
 /** Consumo do Gemini hoje contra o hard cap. Fica dentro do card de IA da Home. */
 export function GeminiUsageLine({ usage }: { usage: GeminiUsage }) {
   const alert = usage.capReached || usage.near || usage.anomaly || usage.batchFallback;
-  const pct = Math.min(100, Math.max(usage.pctCalls, usage.pctTokens));
+  const pctCost = usage.average7dBrl > 0 ? Math.round((usage.costBrl / usage.average7dBrl) * 100) : 0;
+  const countdown = resetCountdown(usage.resetAt ?? usage.resumeAt);
   return (
     <div role="group" className="mt-4 border-t border-border-color pt-3 text-xs text-text-muted" aria-label="Consumo do Gemini hoje">
       <p className="flex flex-wrap items-center gap-1">
         {alert && <CircleAlert className="h-3.5 w-3.5 text-amber-700 dark:text-[#f2a65a]" aria-hidden="true" />}
-        <span className="font-semibold text-text-primary">Consumo Gemini hoje:</span>
-        <span className="tabular-nums">
-          {formatCount(usage.calls)} chamadas · {compactTokens(usage.tokens)} tokens · ~{brl.format(usage.costBrl)}
-        </span>
+        <span className="font-semibold text-text-primary">Consumo Gemini hoje</span>
+        {usage.capReached && <span className="font-semibold text-rose-700 dark:text-rose-300">— limite diário atingido</span>}
       </p>
-      <p className="mt-1 tabular-nums">
-        Limite: {formatCount(usage.limits.calls)} chamadas / {compactTokens(usage.limits.tokens)} tokens ({pct}%)
-        {usage.capReached && ' · pausado até a meia-noite (Pacífico)'}
+      <MetricRow label="Chamadas" used={formatCount(usage.calls)} limit={formatCount(usage.limits.calls)} pct={usage.pctCalls} />
+      <MetricRow label="Tokens" used={compactTokens(usage.tokens)} limit={compactTokens(usage.limits.tokens)} pct={usage.pctTokens} />
+      <p className="tabular-nums">
+        Custo: ~{brl.format(usage.costBrl)}
+        {usage.average7dBrl > 0 && ` (${pctCost}% da média de 7d, ${brl.format(usage.average7dBrl)})`}
+      </p>
+      <p className="mt-1">
+        {countdown ? `Reset em ${countdown} (meia-noite do Pacífico)` : 'Reset à meia-noite do Pacífico'}
+        {usage.capReached && ' · pipeline pausado até lá'}
         {!usage.autoEnrich && ' · enriquecimento automático desligado'}
         {usage.batchFallback && ' · Batch API falhou hoje (tier normal)'}
       </p>

@@ -112,8 +112,31 @@ export function nextPacificMidnight(now = new Date()): Date {
   return new Date(Math.floor(probe.getTime() / 60_000) * 60_000);
 }
 
-function key(day: string, field: Field | 'alert80' | 'anomaly' | 'batch_fallback'): string {
+function key(day: string, field: Field | 'alert80' | 'anomaly' | 'batch_fallback' | 'extra_calls' | 'extra_tokens'): string {
   return `gemini:day:${day}:${field}`;
+}
+
+/**
+ * Override manual do hard cap (admin forçando um lote): soma extra_calls/
+ * extra_tokens aos limites do dia, com o mesmo TTL do contador. Reserva e
+ * leitura de `remainingGeminiCalls` usam o limite efetivo (env + extra).
+ */
+export async function grantGeminiCapOverride(extraCalls: number, extraTokens: number, now = new Date()): Promise<{ extraCalls: number; extraTokens: number }> {
+  const day = pacificDay(now);
+  const calls = await store().incrBy(key(day, 'extra_calls'), Math.max(0, Math.floor(extraCalls)));
+  await store().expire(key(day, 'extra_calls'), RETENTION_SECONDS);
+  const tokens = await store().incrBy(key(day, 'extra_tokens'), Math.max(0, Math.floor(extraTokens)));
+  await store().expire(key(day, 'extra_tokens'), RETENTION_SECONDS);
+  return { extraCalls: calls, extraTokens: tokens };
+}
+
+async function capOverride(day: string): Promise<{ extraCalls: number; extraTokens: number }> {
+  try {
+    const [calls, tokens] = await store().getMany([key(day, 'extra_calls'), key(day, 'extra_tokens')]);
+    return { extraCalls: Number(calls ?? 0) || 0, extraTokens: Number(tokens ?? 0) || 0 };
+  } catch {
+    return { extraCalls: 0, extraTokens: 0 };
+  }
 }
 
 export interface DailyUsage {
@@ -162,15 +185,22 @@ export async function reserveGeminiCalls(calls = 1, now = new Date()): Promise<v
   const day = pacificDay(now);
   let reserved: number;
   let tokens: number;
+  let extraCalls = 0;
+  let extraTokens = 0;
   try {
     reserved = await store().incrBy(key(day, 'calls'), calls);
     await store().expire(key(day, 'calls'), RETENTION_SECONDS);
-    tokens = Number((await store().getMany([key(day, 'tokens')]))[0] ?? 0) || 0;
+    const [tokensRaw, extraCallsRaw, extraTokensRaw] = await store().getMany([key(day, 'tokens'), key(day, 'extra_calls'), key(day, 'extra_tokens')]);
+    tokens = Number(tokensRaw ?? 0) || 0;
+    extraCalls = Number(extraCallsRaw ?? 0) || 0;
+    extraTokens = Number(extraTokensRaw ?? 0) || 0;
   } catch (error) {
     if (error instanceof GeminiUsageUnavailableError) throw error;
     throw new GeminiUsageUnavailableError(error instanceof Error ? error.message : String(error));
   }
-  if (reserved > env.AI_DAILY_CALL_LIMIT || tokens >= env.AI_DAILY_TOKEN_LIMIT) {
+  const callLimit = env.AI_DAILY_CALL_LIMIT + extraCalls;
+  const tokenLimit = env.AI_DAILY_TOKEN_LIMIT + extraTokens;
+  if (reserved > callLimit || tokens >= tokenLimit) {
     await store().incrBy(key(day, 'calls'), -calls);
     const usage = { day, calls: reserved - calls, tokens };
     const error = new GeminiDailyCapError(nextPacificMidnight(now), usage.calls, usage.tokens);
@@ -178,8 +208,8 @@ export async function reserveGeminiCalls(calls = 1, now = new Date()): Promise<v
       logger.error(error.message, {
         calls: usage.calls,
         tokens: usage.tokens,
-        callLimit: env.AI_DAILY_CALL_LIMIT,
-        tokenLimit: env.AI_DAILY_TOKEN_LIMIT,
+        callLimit,
+        tokenLimit,
         resumeAt: error.resumeAt.toISOString(),
       });
     }
@@ -189,9 +219,11 @@ export async function reserveGeminiCalls(calls = 1, now = new Date()): Promise<v
 
 /** Quantas chamadas ainda cabem hoje (para dimensionar um lote da Batch API). */
 export async function remainingGeminiCalls(now = new Date()): Promise<number> {
-  const usage = await getUsage(pacificDay(now));
-  if (usage.tokens >= env.AI_DAILY_TOKEN_LIMIT) return 0;
-  return Math.max(0, env.AI_DAILY_CALL_LIMIT - usage.calls);
+  const day = pacificDay(now);
+  const usage = await getUsage(day);
+  const extra = await capOverride(day);
+  if (usage.tokens >= env.AI_DAILY_TOKEN_LIMIT + extra.extraTokens) return 0;
+  return Math.max(0, env.AI_DAILY_CALL_LIMIT + extra.extraCalls - usage.calls);
 }
 
 export interface TokenUsage {
